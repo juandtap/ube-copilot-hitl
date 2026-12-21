@@ -25,3 +25,10 @@ data/catalogs/
 .idea/
 .DS_Store
 *.log
+
+# Frontend (ui/)
+ui/node_modules/
+ui/dist/
+ui/.env
+ui/.env.*
+!ui/.env.example

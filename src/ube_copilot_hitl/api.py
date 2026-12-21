@@ -1,16 +1,57 @@
 """API REST mínima para handoff_tickets, control HUMAN_LOCKED y curation_queue."""
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
+from ube_copilot_hitl.copilot.catalog import CatalogKnowledgeBase
 from ube_copilot_hitl.copilot.curation import CurationStore
 from ube_copilot_hitl.copilot.schemas import CurationItem, CurationStatus
 from ube_copilot_hitl.whatsapp.ports import HandoffTicketStore
+from ube_copilot_hitl.whatsapp.schemas import HandoffTicket
 from ube_copilot_hitl.whatsapp.service import WhatsAppWebhookService
 
 router = APIRouter(prefix="/api", tags=["hitl"])
+
+ReasonCategory = Literal["LOW_CONFIDENCE", "RULE_BLOCK", "HIGH_INTENT", "USER_REQUEST"]
+
+_RULE_BLOCK_REASONS = frozenset(
+    {
+        "auditoria_control_gestion_derivar",
+        "programa_especial_enfermeria_sin_cupo",
+        "programa_cerrado",
+        "bloqueo_comercial",
+    }
+)
+_HIGH_INTENT_REASONS = frozenset({"cierre_pago_matricula", "cierre_pago"})
+_USER_REQUEST_REASONS = frozenset({"pide_humano", "user_request"})
+
+
+def classify_reason_category(reason: str) -> ReasonCategory:
+    """Agrupa `handoff_reason` en las 4 categorías operativas de la consola HITL."""
+    if reason in _RULE_BLOCK_REASONS:
+        return "RULE_BLOCK"
+    if reason in _HIGH_INTENT_REASONS:
+        return "HIGH_INTENT"
+    if reason in _USER_REQUEST_REASONS:
+        return "USER_REQUEST"
+    return "LOW_CONFIDENCE"
+
+
+async def _serialize_ticket(
+    ticket: HandoffTicket,
+    *,
+    kb: CatalogKnowledgeBase | None,
+    service: WhatsAppWebhookService,
+) -> dict[str, Any]:
+    data = ticket.model_dump(mode="json")
+    program = kb.get_program(ticket.program_id) if kb is not None else None
+    data["program_name"] = program.get("name") if program else None
+    data["modality"] = program.get("modality_raw") or program.get("modality") if program else None
+    data["thread_state"] = await service.get_thread_state(ticket.thread_id)
+    data["reason_category"] = classify_reason_category(ticket.reason)
+    return data
 
 
 class TicketRespondRequest(BaseModel):
@@ -40,14 +81,20 @@ class ReviewCurationRequest(BaseModel):
 @router.get("/tickets")
 async def list_tickets(
     request: Request,
-    ticket_status: str | None = Query(default=None, alias="status"),
+    ticket_status: Annotated[str | None, Query(alias="status")] = None,
+    reason_category: Annotated[ReasonCategory | None, Query()] = None,
 ) -> dict[str, Any]:
-    """Lista tickets en `handoff_tickets` (opcionalmente filtrados por estado)."""
+    """Lista tickets en `handoff_tickets` enriquecidos con modalidad, estado y categoría."""
     store: HandoffTicketStore = request.app.state.ticket_store
-    tickets = await store.list_tickets(status=ticket_status)
+    kb: CatalogKnowledgeBase | None = getattr(request.app.state, "knowledge_base", None)
+    service: WhatsAppWebhookService = request.app.state.whatsapp_service
+    raw_tickets = await store.list_tickets(status=ticket_status)
+    serialized = [await _serialize_ticket(t, kb=kb, service=service) for t in raw_tickets]
+    if reason_category is not None:
+        serialized = [t for t in serialized if t["reason_category"] == reason_category]
     return {
-        "count": len(tickets),
-        "tickets": [t.model_dump(mode="json") for t in tickets],
+        "count": len(serialized),
+        "tickets": serialized,
     }
 
 

@@ -374,11 +374,20 @@ def test_rest_api_tickets_thread_lock_and_curation_queue(
         )
     )
 
-    # Listar tickets abiertos.
-    resp_tickets = client.get("/api/tickets", params={"status": "open"})
+    # Listar tickets abiertos (verifica enriquecimiento para la consola HITL).
+    resp_tickets = client.get(
+        "/api/tickets",
+        params={"status": "open", "reason_category": "LOW_CONFIDENCE"},
+        headers={"Origin": "http://localhost:5173"},
+    )
     assert resp_tickets.status_code == 200
+    assert resp_tickets.headers.get("access-control-allow-origin") == "http://localhost:5173"
     assert resp_tickets.json()["count"] == 1
-    assert resp_tickets.json()["tickets"][0]["ticket_id"] == ticket.ticket_id
+    listed_ticket = resp_tickets.json()["tickets"][0]
+    assert listed_ticket["ticket_id"] == ticket.ticket_id
+    assert listed_ticket["reason_category"] == "LOW_CONFIDENCE"
+    assert listed_ticket["modality"] == "100% en línea"
+    assert listed_ticket["thread_state"] == "AUTO_ACTIVE"
 
     # Tomar y devolver hilo (HUMAN_LOCKED / AUTO_ACTIVE).
     take = client.post("/api/threads/wa:593984239035/take")

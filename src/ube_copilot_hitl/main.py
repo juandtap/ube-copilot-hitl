@@ -6,6 +6,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from fastapi import FastAPI, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
 from redis.asyncio import Redis
 
@@ -60,9 +61,13 @@ def create_app(
     )
     active_ticket_store: HandoffTicketStore = ticket_store or InMemoryHandoffTicketStore()
     active_curation_store: CurationStore = curation_store or InMemoryCurationStore()
+    active_kb = knowledge_base or CatalogKnowledgeBase.load_from_dir(
+        cfg.catalog_data_dir,
+        cfg.catalog_version_tag,
+    )
     active_router_rag: RouterRAGPort = router_rag or CopilotRouterWriter(
         settings=cfg,
-        knowledge_base=knowledge_base,
+        knowledge_base=active_kb,
         llm_client=llm_client,
     )
     whatsapp_service = WhatsAppWebhookService(
@@ -99,6 +104,14 @@ def create_app(
     application.state.whatsapp_service = whatsapp_service
     application.state.ticket_store = active_ticket_store
     application.state.curation_store = active_curation_store
+    application.state.knowledge_base = active_kb
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_allow_origins_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
     application.include_router(whatsapp_router)
     application.include_router(hitl_api_router)
 

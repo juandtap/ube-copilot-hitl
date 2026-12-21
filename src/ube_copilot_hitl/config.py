@@ -74,6 +74,16 @@ class Settings(BaseSettings):
     catalog_data_dir: str = "data/processed"
     catalog_version_tag: str = "ube-2026-11-v2"
 
+    # CORS / Consola HITL
+    cors_allow_origins: str = (
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://localhost:4173"
+    )
+
+    @property
+    def cors_allow_origins_list(self) -> list[str]:
+        """Lista limpia de orígenes permitidos para CORS."""
+        return [origin.strip() for origin in self.cors_allow_origins.split(",") if origin.strip()]
+
     @property
     def allowed_test_numbers_normalized(self) -> frozenset[str]:
         """Conjunto normalizado (formato internacional sin +) de números permitidos."""

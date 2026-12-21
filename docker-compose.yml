@@ -125,6 +125,22 @@ services:
     networks:
       - ube_network
 
+  ui:
+    build:
+      context: ./ui
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: "${VITE_API_URL:-http://localhost:8000}"
+    container_name: ube-copilot-hitl-ui
+    restart: unless-stopped
+    ports:
+      - "${UI_PORT:-5173}:80"
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - ube_network
+
 volumes:
   postgres_data:
   redis_data:
