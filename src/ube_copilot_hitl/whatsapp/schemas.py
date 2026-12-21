@@ -7,7 +7,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 EventDirection = Literal["inbound_lead", "human_reply"]
-ThreadState = Literal["BOT_ACTIVE", "HUMAN_LOCKED"]
+ThreadState = Literal["AUTO_ACTIVE", "HUMAN_LOCKED"]
 
 
 class NormalizedWebhookEvent(BaseModel):
@@ -30,6 +30,8 @@ class RouterResult(BaseModel):
     needs_handoff: bool = False
     handoff_reason: str | None = None
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    program_id: str | None = None
+    summary_3_lines: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -39,9 +41,12 @@ class HandoffTicket(BaseModel):
     ticket_id: str = Field(default_factory=lambda: str(uuid4()))
     thread_id: str
     phone_normalized: str
-    status: Literal["draft", "open"] = "open"
+    program_id: str | None = None
+    confidence_score: float | None = None
+    status: Literal["draft", "open", "resolved"] = "open"
     send_mode: Literal["OFF", "SHADOW", "LIVE"]
     reason: str
+    summary_3_lines: list[str] = Field(default_factory=list)
     draft_reply: str
     lead_messages: list[str]
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))

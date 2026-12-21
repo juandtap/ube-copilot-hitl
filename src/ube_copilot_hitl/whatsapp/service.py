@@ -44,7 +44,7 @@ end
 """
 
 HUMAN_LOCKED_STATE = "HUMAN_LOCKED"
-BOT_ACTIVE_STATE = "BOT_ACTIVE"
+AUTO_ACTIVE_STATE = "AUTO_ACTIVE"
 
 
 def _dedup_key(event_id: str) -> str:
@@ -220,6 +220,34 @@ class WhatsAppWebhookService:
             job_id=job_id,
         )
 
+    async def get_thread_state(self, thread_id: str) -> str:
+        """Devuelve el estado actual del hilo (`HUMAN_LOCKED` o `AUTO_ACTIVE`)."""
+        state = await self.redis.get(_state_key(thread_id))
+        return state or AUTO_ACTIVE_STATE
+
+    async def take_thread(self, thread_id: str) -> dict[str, object]:
+        """Toma el hilo en modo HUMAN_LOCKED y cancela cualquier debounce pendiente."""
+        had_pending_task = False
+        pending_task = self._pending_tasks.pop(thread_id, None)
+        if pending_task is not None and not pending_task.done():
+            pending_task.cancel()
+            had_pending_task = True
+        existing_job = await self.redis.get(_job_key(thread_id))
+        await self.redis.delete(_job_key(thread_id), _pending_key(thread_id))
+        await self.redis.set(_state_key(thread_id), HUMAN_LOCKED_STATE)
+        return {
+            "thread_id": thread_id,
+            "state": HUMAN_LOCKED_STATE,
+            "cancelled_job_id": existing_job,
+            "had_pending_task": had_pending_task,
+        }
+
+    async def release_thread(self, thread_id: str) -> dict[str, object]:
+        """Devuelve el hilo al flujo automático (`AUTO_ACTIVE`)."""
+        await self.redis.set(_state_key(thread_id), AUTO_ACTIVE_STATE)
+        logger.bind(thread_id=thread_id, state=AUTO_ACTIVE_STATE).info("thread_released_to_auto")
+        return {"thread_id": thread_id, "state": AUTO_ACTIVE_STATE}
+
     async def _handle_human_reply(
         self,
         event: NormalizedWebhookEvent,
@@ -335,6 +363,12 @@ class WhatsAppWebhookService:
                 messages=messages,
             )
 
+            summary_lines = router_result.summary_3_lines or [
+                f"Programa: {router_result.program_id or 'N/D'}.",
+                f"Mensaje: {' / '.join(messages)[:140]}",
+                f"Motivo: {router_result.handoff_reason or 'auto_reply'}.",
+            ]
+
             if send_mode == "OFF":
                 WHATSAPP_SEND_ACTIONS_TOTAL.labels(send_mode="OFF", action="logged").inc()
                 logger.bind(
@@ -342,6 +376,9 @@ class WhatsAppWebhookService:
                     phone_normalized=phone_normalized,
                     job_id=job_id,
                     send_mode="OFF",
+                    program_id=router_result.program_id,
+                    confidence_score=router_result.confidence,
+                    handoff_reason=router_result.handoff_reason,
                     intent=router_result.intent,
                     needs_handoff=router_result.needs_handoff,
                     messages_count=len(messages),
@@ -350,9 +387,12 @@ class WhatsAppWebhookService:
                 ticket = HandoffTicket(
                     thread_id=thread_id,
                     phone_normalized=phone_normalized,
+                    program_id=router_result.program_id,
+                    confidence_score=router_result.confidence,
                     status="draft",
                     send_mode="SHADOW",
                     reason=router_result.handoff_reason or "shadow_draft",
+                    summary_3_lines=summary_lines[:3],
                     draft_reply=router_result.reply_text,
                     lead_messages=messages,
                     metadata={"intent": router_result.intent},
@@ -368,9 +408,45 @@ class WhatsAppWebhookService:
                     job_id=job_id,
                     send_mode="SHADOW",
                     ticket_id=ticket.ticket_id,
+                    program_id=router_result.program_id,
+                    confidence_score=router_result.confidence,
+                    handoff_reason=router_result.handoff_reason,
                     intent=router_result.intent,
                 ).info("send_mode_shadow_draft_created")
             else:  # LIVE
+                if router_result.needs_handoff:
+                    # Regla estricta: en escalado NO se envía respuesta automática.
+                    ticket = HandoffTicket(
+                        thread_id=thread_id,
+                        phone_normalized=phone_normalized,
+                        program_id=router_result.program_id,
+                        confidence_score=router_result.confidence,
+                        status="open",
+                        send_mode="LIVE",
+                        reason=router_result.handoff_reason or "router_handoff",
+                        summary_3_lines=summary_lines[:3],
+                        draft_reply=router_result.reply_text,
+                        lead_messages=messages,
+                        metadata={"intent": router_result.intent},
+                    )
+                    await self.ticket_store.create_ticket(ticket)
+                    WHATSAPP_SEND_ACTIONS_TOTAL.labels(
+                        send_mode="LIVE",
+                        action="live_ticket",
+                    ).inc()
+                    logger.bind(
+                        thread_id=thread_id,
+                        phone_normalized=phone_normalized,
+                        job_id=job_id,
+                        send_mode="LIVE",
+                        ticket_id=ticket.ticket_id,
+                        program_id=router_result.program_id,
+                        confidence_score=router_result.confidence,
+                        handoff_reason=router_result.handoff_reason,
+                        intent=router_result.intent,
+                    ).info("send_mode_live_escalated_no_auto_send")
+                    return True
+
                 allowlist = self.settings.allowed_test_numbers_normalized
                 if not allowlist or phone_normalized not in allowlist:
                     WHATSAPP_MESSAGES_IGNORED_ALLOWLIST_TOTAL.inc()
@@ -383,7 +459,9 @@ class WhatsAppWebhookService:
                         phone_normalized=phone_normalized,
                         job_id=job_id,
                         send_mode="LIVE",
-                        reason="live_requires_allowlisted_number",
+                        program_id=router_result.program_id,
+                        confidence_score=router_result.confidence,
+                        handoff_reason="live_requires_allowlisted_number",
                     ).warning("live_send_blocked_not_allowlisted")
                     return False
 
@@ -398,25 +476,11 @@ class WhatsAppWebhookService:
                     phone_normalized=phone_normalized,
                     job_id=job_id,
                     send_mode="LIVE",
+                    program_id=router_result.program_id,
+                    confidence_score=router_result.confidence,
+                    handoff_reason=None,
                     intent=router_result.intent,
                 ).info("send_mode_live_sent")
-
-                if router_result.needs_handoff:
-                    ticket = HandoffTicket(
-                        thread_id=thread_id,
-                        phone_normalized=phone_normalized,
-                        status="open",
-                        send_mode="LIVE",
-                        reason=router_result.handoff_reason or "router_handoff",
-                        draft_reply=router_result.reply_text,
-                        lead_messages=messages,
-                        metadata={"intent": router_result.intent},
-                    )
-                    await self.ticket_store.create_ticket(ticket)
-                    WHATSAPP_SEND_ACTIONS_TOTAL.labels(
-                        send_mode="LIVE",
-                        action="live_ticket",
-                    ).inc()
 
             return True
         finally:

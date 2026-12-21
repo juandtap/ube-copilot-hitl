@@ -63,6 +63,17 @@ class Settings(BaseSettings):
     whatsapp_default_country_code: str = "593"
     whatsapp_verify_token: SecretStr = Field(default=SecretStr("change-me-whatsapp-verify-token"))
 
+    # LLM Router / Writer & Catálogo RAG
+    llm_router_model: str = "gpt-4o-mini"
+    llm_writer_model: str = "gpt-4o-mini"
+    llm_temperature: float = Field(default=0.1, ge=0.0, le=0.2)
+    llm_min_confidence: float = Field(default=0.75, ge=0.0, le=1.0)
+    llm_api_key: SecretStr = Field(default=SecretStr(""))
+    llm_base_url: str = "https://api.openai.com/v1"
+    llm_timeout_seconds: float = Field(default=15.0, gt=0.0)
+    catalog_data_dir: str = "data/processed"
+    catalog_version_tag: str = "ube-2026-11-v2"
+
     @property
     def allowed_test_numbers_normalized(self) -> frozenset[str]:
         """Conjunto normalizado (formato internacional sin +) de números permitidos."""

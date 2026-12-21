@@ -64,6 +64,24 @@ WHATSAPP_SEND_ACTIONS_TOTAL = Counter(
     labelnames=("send_mode", "action"),
 )
 
+COPILOT_AUTO_REPLIES_TOTAL = Counter(
+    "copilot_auto_replies_total",
+    "Auto-respuestas cortas aprobadas por el router/guardrails.",
+    labelnames=("intent",),
+)
+
+COPILOT_ESCALATIONS_TOTAL = Counter(
+    "copilot_escalations_total",
+    "Escalados a handoff_tickets agrupados por motivo.",
+    labelnames=("handoff_reason",),
+)
+
+COPILOT_LLM_ERRORS_TOTAL = Counter(
+    "copilot_llm_errors_total",
+    "Errores al invocar los modelos LLM de router o redactor.",
+    labelnames=("stage",),
+)
+
 
 def resolve_route_label(request: Request) -> str:
     """Devuelve la plantilla de ruta para evitar alta cardinalidad en etiquetas."""

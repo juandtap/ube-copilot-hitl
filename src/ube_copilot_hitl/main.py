@@ -10,7 +10,15 @@ from loguru import logger
 from redis.asyncio import Redis
 
 from ube_copilot_hitl import __version__
+from ube_copilot_hitl.api import router as hitl_api_router
 from ube_copilot_hitl.config import Settings, get_settings
+from ube_copilot_hitl.copilot import (
+    CatalogKnowledgeBase,
+    CopilotRouterWriter,
+    CurationStore,
+    InMemoryCurationStore,
+    LLMClientProtocol,
+)
 from ube_copilot_hitl.logging import configure_logging
 from ube_copilot_hitl.metrics import (
     HTTP_REQUEST_DURATION_SECONDS,
@@ -22,6 +30,7 @@ from ube_copilot_hitl.metrics import (
 from ube_copilot_hitl.whatsapp.ports import (
     AsyncRedisProtocol,
     HandoffTicketStore,
+    InMemoryHandoffTicketStore,
     RouterRAGPort,
     WhatsAppSender,
 )
@@ -35,6 +44,9 @@ def create_app(
     redis_client: AsyncRedisProtocol | None = None,
     router_rag: RouterRAGPort | None = None,
     ticket_store: HandoffTicketStore | None = None,
+    curation_store: CurationStore | None = None,
+    knowledge_base: CatalogKnowledgeBase | None = None,
+    llm_client: LLMClientProtocol | None = None,
     sender: WhatsAppSender | None = None,
     sleep_fn: Callable[[float], Awaitable[None]] | None = None,
 ) -> FastAPI:
@@ -46,11 +58,18 @@ def create_app(
         if redis_client is not None
         else Redis.from_url(cfg.redis_url, decode_responses=True)  # type: ignore[assignment]
     )
+    active_ticket_store: HandoffTicketStore = ticket_store or InMemoryHandoffTicketStore()
+    active_curation_store: CurationStore = curation_store or InMemoryCurationStore()
+    active_router_rag: RouterRAGPort = router_rag or CopilotRouterWriter(
+        settings=cfg,
+        knowledge_base=knowledge_base,
+        llm_client=llm_client,
+    )
     whatsapp_service = WhatsAppWebhookService(
         settings=cfg,
         redis_client=active_redis,
-        router_rag=router_rag,
-        ticket_store=ticket_store,
+        router_rag=active_router_rag,
+        ticket_store=active_ticket_store,
         sender=sender,
         sleep_fn=sleep_fn,
     )
@@ -78,7 +97,10 @@ def create_app(
     )
     application.state.settings = cfg
     application.state.whatsapp_service = whatsapp_service
+    application.state.ticket_store = active_ticket_store
+    application.state.curation_store = active_curation_store
     application.include_router(whatsapp_router)
+    application.include_router(hitl_api_router)
 
     @application.middleware("http")
     async def observe_http_requests(request: Request, call_next) -> Response:

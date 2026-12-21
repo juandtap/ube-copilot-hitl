@@ -308,12 +308,17 @@ def test_scenario_b_allowlisted_number_flows_dedup_debounce_and_send_modes() -> 
     assert shadow_tickets.tickets[0].send_mode == "SHADOW"
     assert shadow_sender.sent == []
 
-    # LIVE: envía solo al número permitido y crea ticket si requiere handoff.
-    _, live_tickets, live_sender = asyncio.run(_run_case("LIVE", needs_handoff=True))
+    # LIVE sin escalado: envía solo al número permitido.
+    _, live_tickets, live_sender = asyncio.run(_run_case("LIVE", needs_handoff=False))
     assert len(live_sender.sent) == 1
     assert live_sender.sent[0]["to"] == "593984239035"
-    assert len(live_tickets.tickets) == 1
-    assert live_tickets.tickets[0].status == "open"
+    assert live_tickets.tickets == []
+
+    # LIVE con escalado: crea ticket abierto SIN enviar respuesta automática.
+    _, esc_tickets, esc_sender = asyncio.run(_run_case("LIVE", needs_handoff=True))
+    assert esc_sender.sent == []
+    assert len(esc_tickets.tickets) == 1
+    assert esc_tickets.tickets[0].status == "open"
 
 
 def test_scenario_b_live_blocks_send_if_allowlist_is_empty() -> None:

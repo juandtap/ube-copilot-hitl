@@ -53,6 +53,12 @@ class HandoffTicketStore(Protocol):
 
     async def create_ticket(self, ticket: HandoffTicket) -> HandoffTicket: ...
 
+    async def list_tickets(self, status: str | None = None) -> list[HandoffTicket]: ...
+
+    async def get_ticket(self, ticket_id: str) -> HandoffTicket | None: ...
+
+    async def resolve_ticket(self, ticket_id: str) -> HandoffTicket | None: ...
+
 
 class WhatsAppSender(Protocol):
     """Puerto para el envío real de mensajes por WhatsApp Business API."""
@@ -221,10 +227,30 @@ class InMemoryHandoffTicketStore:
         logger.bind(
             ticket_id=ticket.ticket_id,
             thread_id=ticket.thread_id,
+            program_id=ticket.program_id,
+            confidence_score=ticket.confidence_score,
             send_mode=ticket.send_mode,
             status=ticket.status,
-            reason=ticket.reason,
+            handoff_reason=ticket.reason,
         ).info("handoff_ticket_created")
+        return ticket
+
+    async def list_tickets(self, status: str | None = None) -> list[HandoffTicket]:
+        if status is None:
+            return list(self.tickets)
+        return [ticket for ticket in self.tickets if ticket.status == status]
+
+    async def get_ticket(self, ticket_id: str) -> HandoffTicket | None:
+        for ticket in self.tickets:
+            if ticket.ticket_id == ticket_id:
+                return ticket
+        return None
+
+    async def resolve_ticket(self, ticket_id: str) -> HandoffTicket | None:
+        ticket = await self.get_ticket(ticket_id)
+        if ticket is None:
+            return None
+        ticket.status = "resolved"
         return ticket
 
 
