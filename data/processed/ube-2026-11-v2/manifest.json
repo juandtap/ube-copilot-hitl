@@ -1,0 +1,32 @@
+{
+  "version_tag": "ube-2026-11-v2",
+  "source_file": "data/catalogs/Catalogo_Carreras_UBE_Noviembre_2026_v2.pdf",
+  "source_sha256": "a8e24414bee1b3e094e3102f12c6e47a689acbb810ecb17db831554b0760d9fb",
+  "ingested_at": "2026-12-21T15:33:46.776396Z",
+  "total_pages": 77,
+  "programs_total": 105,
+  "programs_by_category": {
+    "grado": 22,
+    "maestria": 59,
+    "programa_especial": 15,
+    "validacion_trayectoria": 9
+  },
+  "programs_by_status": {
+    "activa": 102,
+    "cerrada": 2,
+    "sin_cupo": 1
+  },
+  "pricing_options_total": 168,
+  "academic_chunks_total": 209,
+  "policy_rules_total": 2,
+  "style_scripts_excluded_count": 25,
+  "excluded_script_pages": "74-77",
+  "output_files": {
+    "programs": "data/processed/ube-2026-11-v2/programs.jsonl",
+    "program_pricing_options": "data/processed/ube-2026-11-v2/program_pricing_options.jsonl",
+    "program_policy_rules": "data/processed/ube-2026-11-v2/program_policy_rules.jsonl",
+    "academic_chunks": "data/processed/ube-2026-11-v2/academic_chunks.jsonl",
+    "style_reference_scripts": "data/processed/ube-2026-11-v2/style_reference_scripts.jsonl",
+    "manifest": "data/processed/ube-2026-11-v2/manifest.json"
+  }
+}

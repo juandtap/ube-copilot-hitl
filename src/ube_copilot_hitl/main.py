@@ -1,0 +1,144 @@
+"""Punto de entrada de la aplicación FastAPI."""
+
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from time import perf_counter
+from uuid import uuid4
+
+from fastapi import FastAPI, Request, Response
+from loguru import logger
+from redis.asyncio import Redis
+
+from ube_copilot_hitl import __version__
+from ube_copilot_hitl.config import Settings, get_settings
+from ube_copilot_hitl.logging import configure_logging
+from ube_copilot_hitl.metrics import (
+    HTTP_REQUEST_DURATION_SECONDS,
+    HTTP_REQUESTS_IN_PROGRESS,
+    HTTP_REQUESTS_TOTAL,
+    metrics_response,
+    resolve_route_label,
+)
+from ube_copilot_hitl.whatsapp.ports import (
+    AsyncRedisProtocol,
+    HandoffTicketStore,
+    RouterRAGPort,
+    WhatsAppSender,
+)
+from ube_copilot_hitl.whatsapp.router import router as whatsapp_router
+from ube_copilot_hitl.whatsapp.service import WhatsAppWebhookService
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    redis_client: AsyncRedisProtocol | None = None,
+    router_rag: RouterRAGPort | None = None,
+    ticket_store: HandoffTicketStore | None = None,
+    sender: WhatsAppSender | None = None,
+    sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+) -> FastAPI:
+    """Crea y configura la instancia de FastAPI."""
+    cfg = settings or get_settings()
+    owns_redis = redis_client is None
+    active_redis: AsyncRedisProtocol = (
+        redis_client
+        if redis_client is not None
+        else Redis.from_url(cfg.redis_url, decode_responses=True)  # type: ignore[assignment]
+    )
+    whatsapp_service = WhatsAppWebhookService(
+        settings=cfg,
+        redis_client=active_redis,
+        router_rag=router_rag,
+        ticket_store=ticket_store,
+        sender=sender,
+        sleep_fn=sleep_fn,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        configure_logging(
+            level=cfg.log_level,
+            service=cfg.app_name,
+            environment=cfg.app_env,
+        )
+        logger.info("service_started", version=__version__, send_mode=cfg.send_mode)
+        try:
+            yield
+        finally:
+            await whatsapp_service.shutdown()
+            if owns_redis and isinstance(active_redis, Redis):
+                await active_redis.aclose()
+            logger.info("service_stopped")
+
+    application = FastAPI(
+        title=cfg.app_name,
+        version=__version__,
+        lifespan=lifespan,
+    )
+    application.state.settings = cfg
+    application.state.whatsapp_service = whatsapp_service
+    application.include_router(whatsapp_router)
+
+    @application.middleware("http")
+    async def observe_http_requests(request: Request, call_next) -> Response:
+        request_id = request.headers.get("X-Request-ID") or str(uuid4())
+        method = request.method
+        start = perf_counter()
+        status_code = 500
+        in_progress = HTTP_REQUESTS_IN_PROGRESS.labels(method=method)
+        in_progress.inc()
+
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+            response.headers["X-Request-ID"] = request_id
+            return response
+        finally:
+            duration = perf_counter() - start
+            resolved_path = resolve_route_label(request)
+            in_progress.dec()
+            HTTP_REQUESTS_TOTAL.labels(
+                method=method,
+                path=resolved_path,
+                status_code=str(status_code),
+            ).inc()
+            HTTP_REQUEST_DURATION_SECONDS.labels(
+                method=method,
+                path=resolved_path,
+            ).observe(duration)
+
+            log_level = "DEBUG" if resolved_path == "/metrics" else "INFO"
+            logger.bind(
+                request_id=request_id,
+                method=method,
+                path=request.url.path,
+                route=resolved_path,
+                status_code=status_code,
+                duration_ms=round(duration * 1000, 2),
+            ).log(log_level, "http_request")
+
+    @application.get("/", tags=["meta"])
+    async def root() -> dict[str, str]:
+        return {
+            "service": cfg.app_name,
+            "version": __version__,
+            "environment": cfg.app_env,
+        }
+
+    @application.get("/health", tags=["meta"])
+    async def health() -> dict[str, str]:
+        return {
+            "status": "ok",
+            "service": cfg.app_name,
+            "environment": cfg.app_env,
+        }
+
+    @application.get("/metrics", include_in_schema=False)
+    async def metrics() -> Response:
+        return metrics_response()
+
+    return application
+
+
+app = create_app()
