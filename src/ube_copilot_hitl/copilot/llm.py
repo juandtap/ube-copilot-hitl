@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Any, Protocol
 
 import httpx
-import asyncio
 
 from ube_copilot_hitl.copilot.catalog import CatalogKnowledgeBase, normalize_for_search
 from ube_copilot_hitl.copilot.schemas import RouterDecision, RouterIntent, WriterOutput
@@ -36,7 +36,12 @@ _OBJECTION_RE = re.compile(
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+        cleaned = re.sub(
+            r"^```(?:json)?\s*|\s*```$",
+            "",
+            cleaned,
+            flags=re.IGNORECASE | re.DOTALL,
+        ).strip()
     try:
         parsed = json.loads(cleaned)
     except json.JSONDecodeError:
@@ -337,7 +342,13 @@ class OpenAICompatibleLLMClient:
                     message = data["choices"][0]["message"]
                     content = message.get("content") or ""
                     return _extract_json_object(content)
-                except (httpx.HTTPError, json.JSONDecodeError, KeyError, IndexError, ValueError) as exc:
+                except (
+                    httpx.HTTPError,
+                    json.JSONDecodeError,
+                    KeyError,
+                    IndexError,
+                    ValueError,
+                ) as exc:
                     last_exc = exc
                     if attempt < 2:
                         await asyncio.sleep(1.0 * (attempt + 1))

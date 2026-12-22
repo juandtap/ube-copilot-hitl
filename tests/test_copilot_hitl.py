@@ -177,6 +177,7 @@ def test_scenario_b_enfermeria_and_auditoria_blocked_and_create_ticket(
             send_mode="LIVE",
             allowed_test_numbers="593984239035",
             debounce_ttl_seconds=0,
+            llm_api_key="",  # type: ignore[arg-type]
         )
         copilot = CopilotRouterWriter(settings=settings, knowledge_base=catalog_kb)
         service = WhatsAppWebhookService(
@@ -212,7 +213,9 @@ def test_scenario_b_enfermeria_and_auditoria_blocked_and_create_ticket(
                 text="Información del programa especial en Enfermería",
             )
         )
-        await asyncio.sleep(0.08)
+        pending_tasks = list(service._pending_tasks.values())
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks)
 
         # Ni en LIVE se envía respuesta automática cuando hay escalado.
         assert sender.sent == []
@@ -302,6 +305,7 @@ def test_scenario_c_shadow_mode_never_sends_externally(catalog_kb: CatalogKnowle
             send_mode="SHADOW",
             allowed_test_numbers="593984239035",
             debounce_ttl_seconds=0,
+            llm_api_key="",  # type: ignore[arg-type]
         )
         copilot = CopilotRouterWriter(settings=settings, knowledge_base=catalog_kb)
         service = WhatsAppWebhookService(
@@ -319,7 +323,9 @@ def test_scenario_c_shadow_mode_never_sends_externally(catalog_kb: CatalogKnowle
                 text="¿Cuál es el precio y modalidad de Licenciatura en Economía?",
             )
         )
-        await asyncio.sleep(0.08)
+        pending_tasks = list(service._pending_tasks.values())
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks)
 
         assert sender.sent == []
         assert len(tickets.tickets) == 1
