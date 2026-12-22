@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import { AlertCircle, CheckCircle2, RefreshCw } from "lucide-react";
 import { CurationTab } from "@/components/CurationTab";
 import { TicketsTab } from "@/components/TicketsTab";
@@ -8,39 +15,167 @@ import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, type ApprovedFAQ, type CurationItem, type HandoffTicket } from "@/lib/api";
 
+const POLL_INTERVAL_MS = 5000;
+
+function setIfChanged<T>(setter: Dispatch<SetStateAction<T[]>>, next: T[]): void {
+  setter((prev) => {
+    if (prev.length === next.length && JSON.stringify(prev) === JSON.stringify(next)) {
+      return prev;
+    }
+    return next;
+  });
+}
+
+function formatRelativeUpdate(lastUpdatedAt: number | null, now: number): string {
+  if (lastUpdatedAt === null) return "Sincronizando...";
+  const elapsedSec = Math.max(0, Math.floor((now - lastUpdatedAt) / 1000));
+  if (elapsedSec < 5) return "Actualizado hace unos segundos";
+  if (elapsedSec < 60) return `Actualizado hace ${elapsedSec} s`;
+  const elapsedMin = Math.floor(elapsedSec / 60);
+  return `Actualizado hace ${elapsedMin} min`;
+}
+
+function PollingStatus({
+  lastUpdatedAt,
+  isTabVisible,
+  hasError,
+}: {
+  lastUpdatedAt: number | null;
+  isTabVisible: boolean;
+  hasError: boolean;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timerId = window.setInterval(() => {
+      setNow(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timerId);
+  }, []);
+
+  const label = !isTabVisible
+    ? "Auto-refresco en pausa"
+    : hasError
+      ? "Error al actualizar"
+      : formatRelativeUpdate(lastUpdatedAt, now);
+
+  const dotClass = !isTabVisible
+    ? "bg-muted-foreground/50"
+    : hasError
+      ? "bg-amber-500"
+      : "bg-emerald-500";
+
+  return (
+    <span
+      className="hidden sm:inline-flex items-center gap-1.5 text-xs text-muted-foreground whitespace-nowrap"
+      title={
+        lastUpdatedAt !== null
+          ? `Última actualización: ${new Date(lastUpdatedAt).toLocaleTimeString()}`
+          : "Esperando primera sincronización"
+      }
+      aria-live="polite"
+    >
+      <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${dotClass}`} />
+      <span>{label}</span>
+    </span>
+  );
+}
+
 export function App() {
   const [tickets, setTickets] = useState<HandoffTicket[]>([]);
   const [curationItems, setCurationItems] = useState<CurationItem[]>([]);
   const [faqs, setFaqs] = useState<ApprovedFAQ[]>([]);
   const [loading, setLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
+  const [isTabVisible, setIsTabVisible] = useState(() =>
+    typeof document === "undefined" ? true : document.visibilityState === "visible",
+  );
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [openTickets, pendingItems, approvedFaqs] = await Promise.all([
-        api.listOpenTickets(),
-        api.listPendingCuration(),
-        api.listApprovedFaqs(),
-      ]);
-      setTickets(openTickets);
-      setCurationItems(pendingItems);
-      setFaqs(approvedFaqs);
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "No se pudo conectar con la API de FastAPI.",
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const inFlightRef = useRef(false);
+  const mutationSeqRef = useRef(0);
+
+  const loadAll = useCallback(
+    async (options: { background?: boolean; manual?: boolean } = {}) => {
+      const { background = false, manual = false } = options;
+
+      if (inFlightRef.current) {
+        return;
+      }
+
+      inFlightRef.current = true;
+      const requestMutationSeq = mutationSeqRef.current;
+
+      if (manual) {
+        setIsRefreshing(true);
+        setError(null);
+      } else if (!background) {
+        setLoading(true);
+        setError(null);
+      }
+
+      try {
+        const [openTickets, pendingItems, approvedFaqs] = await Promise.all([
+          api.listOpenTickets(),
+          api.listPendingCuration(),
+          api.listApprovedFaqs(),
+        ]);
+
+        // Evitar sobrescribir cambios locales recientes con una respuesta de polling obsoleta.
+        if (background && mutationSeqRef.current !== requestMutationSeq) {
+          return;
+        }
+
+        setIfChanged(setTickets, openTickets);
+        setIfChanged(setCurationItems, pendingItems);
+        setIfChanged(setFaqs, approvedFaqs);
+        setLastUpdatedAt(Date.now());
+        setError((prev) => (prev === null ? prev : null));
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : "No se pudo conectar con la API de FastAPI.";
+        setError((prev) => (prev === message ? prev : message));
+      } finally {
+        inFlightRef.current = false;
+        if (manual) {
+          setIsRefreshing(false);
+        } else if (!background) {
+          setLoading(false);
+        }
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     void loadAll();
+  }, [loadAll]);
+
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      const visible = document.visibilityState === "visible";
+      setIsTabVisible(visible);
+      if (visible) {
+        void loadAll({ background: true });
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void loadAll({ background: true });
+      }
+    }, POLL_INTERVAL_MS);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   }, [loadAll]);
 
   const showNotice = (message: string) => {
@@ -52,6 +187,7 @@ export function App() {
     setError(null);
     try {
       await api.takeThread(threadId);
+      mutationSeqRef.current += 1;
       setTickets((prev) =>
         prev.map((t) => (t.thread_id === threadId ? { ...t, thread_state: "HUMAN_LOCKED" } : t)),
       );
@@ -65,6 +201,7 @@ export function App() {
     setError(null);
     try {
       await api.releaseThread(threadId);
+      mutationSeqRef.current += 1;
       setTickets((prev) =>
         prev.map((t) => (t.thread_id === threadId ? { ...t, thread_state: "AUTO_ACTIVE" } : t)),
       );
@@ -85,6 +222,7 @@ export function App() {
         original_draft: ticket.draft_reply,
         proposed_answer: editedText,
       });
+      mutationSeqRef.current += 1;
       setCurationItems((prev) => [created, ...prev]);
       showNotice("Edición guardada en curation_queue como PENDING.");
     } catch (err) {
@@ -96,6 +234,7 @@ export function App() {
     setError(null);
     try {
       const { faq } = await api.approveCurationItem(itemId);
+      mutationSeqRef.current += 1;
       setCurationItems((prev) => prev.filter((item) => item.item_id !== itemId));
       setFaqs((prev) => [faq, ...prev]);
       showNotice("Ítem aprobado y movido a FAQs aprobadas.");
@@ -108,6 +247,7 @@ export function App() {
     setError(null);
     try {
       await api.rejectCurationItem(itemId);
+      mutationSeqRef.current += 1;
       setCurationItems((prev) => prev.filter((item) => item.item_id !== itemId));
       showNotice("Ítem rechazado.");
     } catch (err) {
@@ -125,10 +265,23 @@ export function App() {
               {api.baseUrl}
             </Badge>
           </div>
-          <Button type="button" variant="outline" size="sm" onClick={() => void loadAll()} disabled={loading}>
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            Actualizar
-          </Button>
+          <div className="flex items-center gap-3">
+            <PollingStatus
+              lastUpdatedAt={lastUpdatedAt}
+              isTabVisible={isTabVisible}
+              hasError={error !== null}
+            />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void loadAll({ manual: true })}
+              disabled={loading || isRefreshing}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading || isRefreshing ? "animate-spin" : ""}`} />
+              Refrescar
+            </Button>
+          </div>
         </div>
       </header>
 
@@ -139,7 +292,12 @@ export function App() {
               <AlertCircle className="h-4 w-4 mt-0.5 shrink-0" />
               <span>{error}</span>
             </div>
-            <Button type="button" variant="ghost" size="sm" onClick={() => void loadAll()}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => void loadAll({ manual: true })}
+            >
               Reintentar
             </Button>
           </Alert>

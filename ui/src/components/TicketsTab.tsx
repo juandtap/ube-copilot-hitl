@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Bot, Inbox, Lock, Save, UserCheck } from "lucide-react";
 import { Badge, type BadgeProps } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -47,6 +47,10 @@ export function TicketsTab({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const lastTicketIdRef = useRef<string | null>(null);
+  const loadedDraftRef = useRef<string>("");
+  const isDraftDirtyRef = useRef(false);
+  const isDraftFocusedRef = useRef(false);
 
   const filteredTickets = useMemo(() => {
     if (filter === "ALL") return tickets;
@@ -59,11 +63,27 @@ export function TicketsTab({
   }, [filteredTickets, selectedId]);
 
   useEffect(() => {
-    if (selectedTicket) {
+    if (!selectedTicket) {
+      lastTicketIdRef.current = null;
+      loadedDraftRef.current = "";
+      isDraftDirtyRef.current = false;
+      setDraftText("");
+      return;
+    }
+
+    if (lastTicketIdRef.current !== selectedTicket.ticket_id) {
+      lastTicketIdRef.current = selectedTicket.ticket_id;
+      loadedDraftRef.current = selectedTicket.draft_reply;
+      isDraftDirtyRef.current = false;
       setSelectedId(selectedTicket.ticket_id);
       setDraftText(selectedTicket.draft_reply);
-    } else {
-      setDraftText("");
+      return;
+    }
+
+    // Durante el polling en el mismo ticket, no sobrescribir el borrador si el usuario está editando.
+    if (!isDraftDirtyRef.current && !isDraftFocusedRef.current) {
+      loadedDraftRef.current = selectedTicket.draft_reply;
+      setDraftText(selectedTicket.draft_reply);
     }
   }, [selectedTicket?.ticket_id, selectedTicket?.draft_reply]);
 
@@ -287,7 +307,17 @@ export function TicketsTab({
                     <Textarea
                       id="draft-reply-editor"
                       value={draftText}
-                      onChange={(event) => setDraftText(event.target.value)}
+                      onFocus={() => {
+                        isDraftFocusedRef.current = true;
+                      }}
+                      onBlur={() => {
+                        isDraftFocusedRef.current = false;
+                      }}
+                      onChange={(event) => {
+                        const nextValue = event.target.value;
+                        isDraftDirtyRef.current = nextValue !== loadedDraftRef.current;
+                        setDraftText(nextValue);
+                      }}
                       placeholder="Edita la respuesta propuesta antes de guardarla en curation_queue..."
                       rows={5}
                     />

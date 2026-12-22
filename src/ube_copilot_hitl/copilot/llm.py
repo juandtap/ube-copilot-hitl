@@ -7,6 +7,7 @@ import re
 from typing import Any, Protocol
 
 import httpx
+import asyncio
 
 from ube_copilot_hitl.copilot.catalog import CatalogKnowledgeBase, normalize_for_search
 from ube_copilot_hitl.copilot.schemas import RouterDecision, RouterIntent, WriterOutput
@@ -30,6 +31,36 @@ _OBJECTION_RE = re.compile(
     r"costoso|presupuesto)\b",
     re.IGNORECASE,
 )
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            raise
+        parsed = json.loads(cleaned[start : end + 1])
+    if not isinstance(parsed, dict):
+        raise ValueError("La respuesta LLM no es un objeto JSON.")
+    return parsed
+
+
+def _normalize_summary_lines(value: Any) -> list[str]:
+    if isinstance(value, list):
+        return [str(item).strip() for item in value if str(item).strip()][:3]
+    if isinstance(value, str) and value.strip():
+        parts = [
+            line.lstrip("-•*0123456789. ").strip()
+            for line in value.splitlines()
+            if line.strip()
+        ]
+        return (parts or [value.strip()])[:3]
+    return []
 
 
 def _format_usd_short(value: float | int | None) -> str | None:
@@ -253,7 +284,6 @@ class RuleBasedFallbackLLMClient:
         ]
         return WriterOutput(reply_text="\n".join(lines[:4]), summary_3_lines=summary)
 
-
 class OpenAICompatibleLLMClient:
     """Cliente HTTP para modelos compatibles con OpenAI Chat Completions (JSON mode)."""
 
@@ -290,16 +320,31 @@ class OpenAICompatibleLLMClient:
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
+        last_exc: Exception | None = None
         async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-            response = await client.post(
-                f"{self.base_url}/chat/completions",
-                headers=headers,
-                json=payload,
-            )
-            response.raise_for_status()
-            data = response.json()
-        content = data["choices"][0]["message"]["content"]
-        return json.loads(content)
+            for attempt in range(3):
+                try:
+                    response = await client.post(
+                        f"{self.base_url}/chat/completions",
+                        headers=headers,
+                        json=payload,
+                    )
+                    if response.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                        await asyncio.sleep(1.5 * (attempt + 1))
+                        continue
+                    response.raise_for_status()
+                    data = response.json()
+                    message = data["choices"][0]["message"]
+                    content = message.get("content") or ""
+                    return _extract_json_object(content)
+                except (httpx.HTTPError, json.JSONDecodeError, KeyError, IndexError, ValueError) as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        await asyncio.sleep(1.0 * (attempt + 1))
+                        continue
+                    raise
+        assert last_exc is not None
+        raise last_exc
 
     async def route(
         self,
@@ -380,4 +425,6 @@ class OpenAICompatibleLLMClient:
             system_prompt=system_prompt,
             user_prompt=user_prompt,
         )
+        if "summary_3_lines" in raw:
+            raw["summary_3_lines"] = _normalize_summary_lines(raw["summary_3_lines"])
         return WriterOutput.model_validate(raw)
