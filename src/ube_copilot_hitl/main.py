@@ -28,6 +28,7 @@ from ube_copilot_hitl.metrics import (
     metrics_response,
     resolve_route_label,
 )
+from ube_copilot_hitl.persistence import PostgresPersistenceStore
 from ube_copilot_hitl.whatsapp.ports import (
     AsyncRedisProtocol,
     HandoffTicketStore,
@@ -59,8 +60,20 @@ def create_app(
         if redis_client is not None
         else Redis.from_url(cfg.redis_url, decode_responses=True)  # type: ignore[assignment]
     )
-    active_ticket_store: HandoffTicketStore = ticket_store or InMemoryHandoffTicketStore()
-    active_curation_store: CurationStore = curation_store or InMemoryCurationStore()
+    shared_persistence: PostgresPersistenceStore | None = None
+    if ticket_store is None and curation_store is None and cfg.app_env != "test":
+        shared_persistence = PostgresPersistenceStore(cfg.database_url)
+
+    active_ticket_store: HandoffTicketStore = ticket_store or shared_persistence or (
+        InMemoryHandoffTicketStore()
+        if cfg.app_env == "test"
+        else PostgresPersistenceStore(cfg.database_url)
+    )
+    active_curation_store: CurationStore = curation_store or shared_persistence or (
+        InMemoryCurationStore()
+        if cfg.app_env == "test"
+        else PostgresPersistenceStore(cfg.database_url)
+    )
     active_kb = knowledge_base or CatalogKnowledgeBase.load_from_dir(
         cfg.catalog_data_dir,
         cfg.catalog_version_tag,
@@ -81,16 +94,45 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        nonlocal active_ticket_store, active_curation_store
         configure_logging(
             level=cfg.log_level,
             service=cfg.app_name,
             environment=cfg.app_env,
         )
+
+        persistence_stores = {
+            store
+            for store in (active_ticket_store, active_curation_store)
+            if isinstance(store, PostgresPersistenceStore)
+        }
+        persistence_ready = True
+        for persistence in persistence_stores:
+            try:
+                await persistence.ensure_schema()
+            except Exception as exc:
+                persistence_ready = False
+                logger.bind(database="postgres").warning(
+                    "postgres_persistence_unavailable_fallback_memory",
+                    error_type=type(exc).__name__,
+                )
+
+        if not persistence_ready:
+            if ticket_store is None:
+                active_ticket_store = InMemoryHandoffTicketStore()
+            if curation_store is None:
+                active_curation_store = InMemoryCurationStore()
+            whatsapp_service.ticket_store = active_ticket_store
+            _app.state.ticket_store = active_ticket_store
+            _app.state.curation_store = active_curation_store
+
         logger.info("service_started", version=__version__, send_mode=cfg.send_mode)
         try:
             yield
         finally:
             await whatsapp_service.shutdown()
+            for persistence in persistence_stores:
+                await persistence.close()
             if owns_redis and isinstance(active_redis, Redis):
                 await active_redis.aclose()
             logger.info("service_stopped")

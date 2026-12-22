@@ -3,14 +3,16 @@
 ## 1. Propósito y objetivo del MVP
 - Copilot comercial por WhatsApp para UBE: clasifica intención, consulta el catálogo RAG y prepara respuestas cortas.
 - Flujo de seguridad: `SHADOW` primero (observar y generar borradores sin envío); luego `LIVE` solo con allowlist y validación operativa.
-- Escalar a HITL por excepción: `RULE_BLOCK`, `HIGH_INTENT`, `USER_REQUEST` y `LOW_CONFIDENCE`. En LIVE, un escalado nunca envía respuesta automática.
+- Escalar a HITL por excepción: `RULE_BLOCK`, `HIGH_INTENT`, `USER_REQUEST` y `LOW_CONFIDENCE`.
+- Precedencia operativa: un programa cerrado o sin cupo conserva `RULE_BLOCK` aunque el mensaje incluya lenguaje de inscripción/pago; luego se evalúan demás categorías.
+- En LIVE, un escalado nunca envía respuesta automática.
 - Razones críticas conocidas: `auditoria_control_gestion_derivar`, `programa_especial_enfermeria_sin_cupo`, `programa_cerrado`, `bloqueo_comercial`, `cierre_pago_matricula`, `pide_humano` y fallos/baja evidencia/confianza.
 
 ## 2. Stack y arquitectura
 - Backend Python 3.12: FastAPI, Pydantic Settings, Loguru, Prometheus client, Uvicorn.
 - Docker Compose: app, Redis 7, Postgres 16 + pgvector, Prometheus 3, Grafana 11 y UI Nginx/Vite.
 - Redis implementa dedup por `event_id`, debounce de mensajes, cola pendiente, estados de hilo y lock atómico con compare-and-delete.
-- Postgres está preparado con pgvector (`infra/postgres/init/01-pgvector.sql`), pero **tickets, curation y FAQs actuales siguen en almacenes en memoria**; aún no hay persistencia real de estas colas en Postgres.
+- Postgres mantiene `handoff_tickets`, `curation_queue` y `approved_faqs`; Redis conserva estados de hilo y colas/debounce según sus volúmenes AOF.
 - Frontend: React 18, TypeScript, Vite 6, Tailwind y componentes locales Radix-style.
 - Catálogo RAG local: `data/processed/ube-2026-11-v2`, versión por `CATALOG_VERSION_TAG`; archivos principales `programs.jsonl`, `academic_chunks.jsonl`, políticas/precios y guiones de estilo.
 - Búsqueda híbrida BM25 + TF/coseno sobre el catálogo. Los guiones de estilo solo sirven como referencia y no se indexan como precios.
@@ -39,16 +41,16 @@
 - Endpoints disponibles: `/health`, `/metrics`, `/webhooks/whatsapp`, `/api/tickets`, `/api/threads/{id}/{take|release|state}`, `/api/curation`, `/api/faqs`.
 - Métricas cubren HTTP, dedup/allowlist, locks, latencia webhook/proceso, envíos, auto-respuestas, escalados y errores LLM.
 - UI compila (`npm run build`) correctamente.
-- Suite Python verificada: `27 passed` con `uv run pytest`; los escenarios TTL 0 esperan las tareas reales de debounce y usan fallback determinístico.
+- Suite Python verificada: `31 passed, 1 skipped` con `uv run pytest`; la integración PostgreSQL se ejecuta si `TEST_POSTGRES_DATABASE_URL` está definida.
 - `ruff check .` pasa sin errores.
+- Persistencia: `handoff_tickets`, `curation_queue` y `approved_faqs` usan PostgreSQL fuera de tests; tests usan memoria explícitamente.
 
 ## 5. Pendientes / próximos pasos
 1. Validar una auto-respuesta válida end-to-end en `SHADOW`: debe registrar el borrador/log sin envío (`sender.sent == []`) y **no crear ticket en `handoff_tickets`**; los tickets solo se crean para casos escalados.
 2. Subir `DEBOUNCE_TTL_SECONDS` de 20 a 60–180 segundos tras evaluar UX y carga (también ajustar esperas de pruebas).
-3. Implementar persistencia real de tickets, curación y estados en Postgres/Redis según modelo operativo.
-4. Conectar el sender real de WhatsApp Business y validar firmas/token, reintentos y errores antes de LIVE.
-5. Pasar a LIVE solo con allowlist, número real excluido por defecto, logs y rollback inmediato a SHADOW/OFF.
-6. Añadir/activar pruebas de integración para el endpoint real de Gemini y el webhook real de Meta.
+3. Conectar el sender real de WhatsApp Business y validar firmas/token, reintentos y errores antes de LIVE.
+4. Pasar a LIVE solo con allowlist, número real excluido por defecto, logs y rollback inmediato a SHADOW/OFF.
+5. Añadir/activar pruebas de integración para el endpoint real de Gemini y el webhook real de Meta.
 
 ## 6. Comandos rápidos
 ```bash

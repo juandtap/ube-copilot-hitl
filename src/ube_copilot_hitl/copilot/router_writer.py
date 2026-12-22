@@ -65,7 +65,8 @@ def _evaluate_handoff_reason(
     """Aplica reglas estrictas de negocio; devuelve `handoff_reason` o `None` si auto-responde."""
     norm_q = normalize_for_search(combined_query)
 
-    # 1) Auditoría y Control de Gestión → derivar siempre.
+    # 1) RULE_BLOCK tiene máxima prioridad: Auditoría y Control de Gestión deriva siempre,
+    # incluso si el lead incluye lenguaje de inscripción o pago en el mismo mensaje.
     if (
         (program is not None and "auditoria-y-control-de-gestion" in program.get("program_id", ""))
         or ("auditoria" in norm_q and "control" in norm_q)

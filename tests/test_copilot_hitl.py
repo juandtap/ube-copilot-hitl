@@ -8,6 +8,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
+from ube_copilot_hitl.api import classify_reason_category
 from ube_copilot_hitl.config import Settings
 from ube_copilot_hitl.copilot import (
     CatalogKnowledgeBase,
@@ -449,3 +450,38 @@ def test_rest_api_tickets_thread_lock_and_curation_queue(
     assert "copilot_auto_replies_total" in metrics_text
     assert "copilot_escalations_total" in metrics_text
     assert "copilot_llm_errors_total" in metrics_text
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_reason"),
+    [
+        (
+            "Ya quiero inscribirme en Auditoría y Control de Gestión",
+            "auditoria_control_gestion_derivar",
+        ),
+        (
+            "Ya quiero inscribirme en el Programa especial de Enfermería",
+            "programa_especial_enfermeria_sin_cupo",
+        ),
+    ],
+)
+def test_blocked_program_with_enrollment_text_is_rule_block(
+    catalog_kb: CatalogKnowledgeBase,
+    message: str,
+    expected_reason: str,
+) -> None:
+    """Un programa cerrado/sin cupo conserva RULE_BLOCK aunque haya cierre de inscripción."""
+    settings = Settings(app_env="test", llm_api_key="")  # type: ignore[arg-type]
+    copilot = CopilotRouterWriter(settings=settings, knowledge_base=catalog_kb)
+
+    result = asyncio.run(
+        copilot.route_and_answer(
+            thread_id="wa:block-rule",
+            phone_normalized="593984239035",
+            messages=[message],
+        )
+    )
+
+    assert result.needs_handoff is True
+    assert result.handoff_reason == expected_reason
+    assert classify_reason_category(result.handoff_reason or "") == "RULE_BLOCK"

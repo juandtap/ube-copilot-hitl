@@ -29,7 +29,7 @@ _USER_REQUEST_REASONS = frozenset({"pide_humano", "user_request"})
 
 
 def classify_reason_category(reason: str) -> ReasonCategory:
-    """Agrupa `handoff_reason` en las 4 categorías operativas de la consola HITL."""
+    """Asigna categoría con precedencia: RULE_BLOCK → HIGH_INTENT → USER_REQUEST."""
     if reason in _RULE_BLOCK_REASONS:
         return "RULE_BLOCK"
     if reason in _HIGH_INTENT_REASONS:
