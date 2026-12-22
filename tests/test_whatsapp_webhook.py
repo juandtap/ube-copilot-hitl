@@ -301,8 +301,13 @@ def test_scenario_b_allowlisted_number_flows_dedup_debounce_and_send_modes() -> 
     assert off_tickets.tickets == []
     assert off_sender.sent == []
 
-    # SHADOW: genera borrador/ticket sin enviar.
-    _, shadow_tickets, shadow_sender = asyncio.run(_run_case("SHADOW"))
+    # SHADOW sin escalado: solo registra el borrador (ni ticket ni envío).
+    _, auto_tickets, auto_sender = asyncio.run(_run_case("SHADOW", needs_handoff=False))
+    assert auto_tickets.tickets == []
+    assert auto_sender.sent == []
+
+    # SHADOW con escalado: crea ticket en borrador sin enviar.
+    _, shadow_tickets, shadow_sender = asyncio.run(_run_case("SHADOW", needs_handoff=True))
     assert len(shadow_tickets.tickets) == 1
     assert shadow_tickets.tickets[0].status == "draft"
     assert shadow_tickets.tickets[0].send_mode == "SHADOW"

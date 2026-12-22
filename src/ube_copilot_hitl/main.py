@@ -3,6 +3,7 @@
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from time import perf_counter
+from typing import Any
 from uuid import uuid4
 
 from fastapi import FastAPI, Request, Response
@@ -126,6 +127,14 @@ def create_app(
             _app.state.ticket_store = active_ticket_store
             _app.state.curation_store = active_curation_store
 
+        if not active_kb.programs or not active_kb.chunks:
+            logger.bind(
+                catalog_data_dir=cfg.catalog_data_dir,
+                catalog_version=cfg.catalog_version_tag,
+                programs=len(active_kb.programs),
+                chunks=len(active_kb.chunks),
+            ).warning("catalog_not_loaded")
+
         logger.info("service_started", version=__version__, send_mode=cfg.send_mode)
         try:
             yield
@@ -204,11 +213,33 @@ def create_app(
         }
 
     @application.get("/health", tags=["meta"])
-    async def health() -> dict[str, str]:
+    async def health() -> dict[str, Any]:
+        """Liveness con diagnóstico: responde 200 también en `degraded`."""
+        # Se lee de app.state porque el arranque puede sustituir PostgreSQL por memoria.
+        uses_postgres = all(
+            isinstance(store, PostgresPersistenceStore)
+            for store in (application.state.ticket_store, application.state.curation_store)
+        )
+        catalog_loaded = bool(active_kb.programs and active_kb.chunks)
+
+        warnings: list[str] = []
+        if not uses_postgres and cfg.app_env != "test":
+            warnings.append("persistence_in_memory_data_lost_on_restart")
+        if not catalog_loaded:
+            warnings.append("catalog_not_loaded")
+
         return {
-            "status": "ok",
+            "status": "degraded" if warnings else "ok",
             "service": cfg.app_name,
             "environment": cfg.app_env,
+            "persistence": {"backend": "postgres" if uses_postgres else "memory"},
+            "catalog": {
+                "loaded": catalog_loaded,
+                "version": active_kb.version_tag,
+                "programs": len(active_kb.programs),
+                "chunks": len(active_kb.chunks),
+            },
+            "warnings": warnings,
         }
 
     @application.get("/metrics", include_in_schema=False)

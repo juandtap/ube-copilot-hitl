@@ -383,6 +383,23 @@ class WhatsAppWebhookService:
                     needs_handoff=router_result.needs_handoff,
                     messages_count=len(messages),
                 ).info("send_mode_off_logged")
+            elif send_mode == "SHADOW" and not router_result.needs_handoff:
+                # Auto-respuesta válida: el borrador solo queda en el log, sin ticket ni envío.
+                WHATSAPP_SEND_ACTIONS_TOTAL.labels(
+                    send_mode="SHADOW",
+                    action="shadow_auto_reply",
+                ).inc()
+                logger.bind(
+                    thread_id=thread_id,
+                    phone_normalized=phone_normalized,
+                    job_id=job_id,
+                    send_mode="SHADOW",
+                    program_id=router_result.program_id,
+                    confidence_score=router_result.confidence,
+                    handoff_reason=None,
+                    intent=router_result.intent,
+                    draft_reply=router_result.reply_text,
+                ).info("send_mode_shadow_auto_reply_logged")
             elif send_mode == "SHADOW":
                 ticket = HandoffTicket(
                     thread_id=thread_id,
@@ -391,7 +408,7 @@ class WhatsAppWebhookService:
                     confidence_score=router_result.confidence,
                     status="draft",
                     send_mode="SHADOW",
-                    reason=router_result.handoff_reason or "shadow_draft",
+                    reason=router_result.handoff_reason or "router_handoff",
                     summary_3_lines=summary_lines[:3],
                     draft_reply=router_result.reply_text,
                     lead_messages=messages,

@@ -30,7 +30,22 @@ def test_root_returns_service_metadata(client: TestClient) -> None:
 def test_health_endpoint(client: TestClient) -> None:
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.json()["status"] == "ok"
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["persistence"] == {"backend": "memory"}
+    assert body["catalog"]["loaded"] is True
+    assert body["catalog"]["programs"] > 0
+    assert body["warnings"] == []
+
+
+def test_health_warns_when_catalog_is_missing(tmp_path: Path) -> None:
+    settings = Settings(app_env="test", catalog_data_dir=str(tmp_path))
+    response = TestClient(create_app(settings)).get("/health")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "degraded"
+    assert body["catalog"]["loaded"] is False
+    assert body["warnings"] == ["catalog_not_loaded"]
 
 
 def test_metrics_endpoint_exposes_prometheus_metrics(client: TestClient) -> None:

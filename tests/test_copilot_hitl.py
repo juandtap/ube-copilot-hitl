@@ -7,6 +7,7 @@ import json
 
 import pytest
 from fastapi.testclient import TestClient
+from loguru import logger
 
 from ube_copilot_hitl.api import classify_reason_category
 from ube_copilot_hitl.config import Settings
@@ -295,7 +296,8 @@ def test_becas_cierre_and_llm_error_escalate(catalog_kb: CatalogKnowledgeBase) -
 
 
 def test_scenario_c_shadow_mode_never_sends_externally(catalog_kb: CatalogKnowledgeBase) -> None:
-    """(c) SEND_MODE=SHADOW genera borrador/ticket sin ningún envío externo."""
+    """(c) SHADOW registra la auto-respuesta en el log, sin ticket ni envío externo."""
+    records: list[dict] = []
 
     async def _run() -> None:
         redis = InMemoryRedis()
@@ -329,15 +331,19 @@ def test_scenario_c_shadow_mode_never_sends_externally(catalog_kb: CatalogKnowle
             await asyncio.gather(*pending_tasks)
 
         assert sender.sent == []
-        assert len(tickets.tickets) == 1
-        draft = tickets.tickets[0]
-        assert draft.send_mode == "SHADOW"
-        assert draft.status == "draft"
-        assert draft.program_id == "grado:licenciatura-en-economia"
-        assert "$140" in draft.draft_reply
+        assert tickets.tickets == []
         await service.shutdown()
 
-    asyncio.run(_run())
+    sink_id = logger.add(lambda message: records.append(message.record), level="INFO")
+    try:
+        asyncio.run(_run())
+    finally:
+        logger.remove(sink_id)
+
+    drafts = [r for r in records if r["message"] == "send_mode_shadow_auto_reply_logged"]
+    assert len(drafts) == 1
+    assert drafts[0]["extra"]["program_id"] == "grado:licenciatura-en-economia"
+    assert "$140" in drafts[0]["extra"]["draft_reply"]
 
 
 def test_rest_api_tickets_thread_lock_and_curation_queue(

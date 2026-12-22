@@ -6,12 +6,13 @@ import asyncio
 import os
 
 import pytest
+from fastapi.testclient import TestClient
 
 from ube_copilot_hitl.config import Settings
 from ube_copilot_hitl.copilot import CurationItem, InMemoryCurationStore
 from ube_copilot_hitl.main import create_app
 from ube_copilot_hitl.persistence import SCHEMA_SQL, PostgresPersistenceStore
-from ube_copilot_hitl.whatsapp import HandoffTicket, InMemoryHandoffTicketStore
+from ube_copilot_hitl.whatsapp import HandoffTicket, InMemoryHandoffTicketStore, InMemoryRedis
 
 
 def test_test_environment_uses_explicit_memory_stores() -> None:
@@ -28,6 +29,39 @@ def test_schema_sql_is_idempotent_and_defines_handoff_tables() -> None:
     assert "CREATE TABLE IF NOT EXISTS CURATION_QUEUE" in normalized
     assert "CREATE TABLE IF NOT EXISTS APPROVED_FAQS" in normalized
     assert "CREATE INDEX IF NOT EXISTS" in normalized
+
+
+def test_health_reports_memory_fallback_when_postgres_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fail(_self: PostgresPersistenceStore) -> None:
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(PostgresPersistenceStore, "ensure_schema", fail)
+    app = create_app(Settings(app_env="development"), redis_client=InMemoryRedis())
+
+    with TestClient(app) as client:
+        response = client.get("/health")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "degraded"
+    assert body["persistence"] == {"backend": "memory"}
+    assert "persistence_in_memory_data_lost_on_restart" in body["warnings"]
+
+
+def test_health_reports_postgres_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def succeed(_self: PostgresPersistenceStore) -> None:
+        return None
+
+    monkeypatch.setattr(PostgresPersistenceStore, "ensure_schema", succeed)
+    app = create_app(Settings(app_env="development"), redis_client=InMemoryRedis())
+
+    with TestClient(app) as client:
+        body = client.get("/health").json()
+
+    assert body["status"] == "ok"
+    assert body["persistence"] == {"backend": "postgres"}
 
 
 def test_postgres_repository_round_trip_when_configured() -> None:
@@ -62,12 +96,19 @@ def test_postgres_repository_round_trip_when_configured() -> None:
             )
             assert approved is not None
             assert approved[0].status == "APPROVED"
-            assert await store.list_faqs()
-
             await store.resolve_ticket(ticket.ticket_id)
-            resolved = await store.get_ticket(ticket.ticket_id)
-            assert resolved is not None
-            assert resolved.status == "resolved"
+
+            # Simula el reinicio de `app`: cierra el pool y lee desde una instancia nueva.
+            await store.close()
+            store = PostgresPersistenceStore(database_url)
+            await store.ensure_schema()
+
+            assert await store.get_ticket(ticket.ticket_id) == ticket.model_copy(
+                update={"status": "resolved"}
+            )
+            assert await store.get_item(item.item_id) == approved[0]
+            faqs = [f for f in await store.list_faqs() if f.curation_item_id == item.item_id]
+            assert faqs == [approved[1]]
             assert await store.reject("missing-item") is None
         finally:
             if store.pool is not None:

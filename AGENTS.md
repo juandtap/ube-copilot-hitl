@@ -41,12 +41,15 @@
 - Endpoints disponibles: `/health`, `/metrics`, `/webhooks/whatsapp`, `/api/tickets`, `/api/threads/{id}/{take|release|state}`, `/api/curation`, `/api/faqs`.
 - Métricas cubren HTTP, dedup/allowlist, locks, latencia webhook/proceso, envíos, auto-respuestas, escalados y errores LLM.
 - UI compila (`npm run build`) correctamente.
-- Suite Python verificada: `31 passed, 1 skipped` con `uv run pytest`; la integración PostgreSQL se ejecuta si `TEST_POSTGRES_DATABASE_URL` está definida.
+- Suite Python verificada: `34 passed, 1 skipped` con `uv run pytest`; la integración PostgreSQL se ejecuta si `TEST_POSTGRES_DATABASE_URL` está definida.
 - `ruff check .` pasa sin errores.
+- `SHADOW`: las auto-respuestas solo registran el borrador en el log; los tickets (`draft`) se crean únicamente para escalados.
+- `/health` informa `persistence.backend` (`postgres`/`memory`, fijado al arrancar), `catalog` y `warnings`; devuelve `degraded` (HTTP 200) si cae a memoria fuera de tests o si falta el catálogo.
+- La imagen Docker incluye `data/processed`; actualizar el catálogo requiere reconstruir `app`.
 - Persistencia: `handoff_tickets`, `curation_queue` y `approved_faqs` usan PostgreSQL fuera de tests; tests usan memoria explícitamente.
 
 ## 5. Pendientes / próximos pasos
-1. Validar una auto-respuesta válida end-to-end en `SHADOW`: debe registrar el borrador/log sin envío (`sender.sent == []`) y **no crear ticket en `handoff_tickets`**; los tickets solo se crean para casos escalados.
+1. Validar end-to-end en el stack Docker una auto-respuesta en `SHADOW` (log `send_mode_shadow_auto_reply_logged` con `draft_reply`, sin envío ni ticket; ya cubierto por tests) y la persistencia tras reiniciar `app`.
 2. Subir `DEBOUNCE_TTL_SECONDS` de 20 a 60–180 segundos tras evaluar UX y carga (también ajustar esperas de pruebas).
 3. Conectar el sender real de WhatsApp Business y validar firmas/token, reintentos y errores antes de LIVE.
 4. Pasar a LIVE solo con allowlist, número real excluido por defecto, logs y rollback inmediato a SHADOW/OFF.

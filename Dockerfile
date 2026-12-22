@@ -18,6 +18,8 @@ RUN uv sync --frozen --no-dev --no-install-project
 # Copiar código fuente e instalar el proyecto
 COPY src ./src
 COPY app ./app
+# Catálogo RAG procesado (CATALOG_DATA_DIR=data/processed, relativo a /app)
+COPY data/processed ./data/processed
 RUN uv sync --frozen --no-dev
 
 # Usuario no root
