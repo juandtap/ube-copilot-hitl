@@ -63,8 +63,10 @@ class Settings(BaseSettings):
     whatsapp_default_country_code: str = "593"
     whatsapp_verify_token: SecretStr = Field(default=SecretStr("change-me-whatsapp-verify-token"))
 
-    # Autenticación de /api/* (cabecera X-API-Key); vacía = API de gestión deshabilitada
-    hitl_api_key: SecretStr = Field(default=SecretStr(""))
+    # PENDIENTE antes de LIVE o de exponer el servicio: login con usuario y contraseña.
+    # false = /api/* abierto (solo pruebas locales); true = cerrado con 503 hasta implementarlo
+    # en `api.get_current_user`.
+    hitl_auth_enabled: bool = False
 
     # LLM Router / Writer & Catálogo RAG
     llm_router_model: str = "gpt-4o-mini"

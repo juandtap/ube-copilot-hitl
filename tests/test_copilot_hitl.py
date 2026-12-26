@@ -6,10 +6,11 @@ import asyncio
 import json
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from loguru import logger
 
-from ube_copilot_hitl.api import classify_reason_category
+from ube_copilot_hitl.api import classify_reason_category, get_current_user
 from ube_copilot_hitl.config import Settings
 from ube_copilot_hitl.copilot import (
     CatalogKnowledgeBase,
@@ -18,6 +19,7 @@ from ube_copilot_hitl.copilot import (
     RouterDecision,
     WriterOutput,
 )
+from ube_copilot_hitl.copilot.llm import OpenAICompatibleLLMClient
 from ube_copilot_hitl.logging import configure_logging
 from ube_copilot_hitl.main import create_app
 from ube_copilot_hitl.metrics import (
@@ -357,7 +359,6 @@ def test_rest_api_tickets_thread_lock_and_curation_queue(
         app_env="test",
         send_mode="SHADOW",
         allowed_test_numbers="593984239035",
-        hitl_api_key="test-key",  # type: ignore[arg-type]
     )
     app = create_app(
         settings,
@@ -366,7 +367,7 @@ def test_rest_api_tickets_thread_lock_and_curation_queue(
         curation_store=curation,
         knowledge_base=catalog_kb,
     )
-    client = TestClient(app, headers={"X-API-Key": "test-key"})
+    client = TestClient(app)
 
     # Crear un ticket directamente en el store para probar el flujo REST.
     from ube_copilot_hitl.whatsapp import HandoffTicket
@@ -586,36 +587,44 @@ def test_price_reply_over_four_lines_does_not_lose_values(
     assert "$140" in result.reply_text
 
 
-@pytest.mark.parametrize(
-    ("configured", "headers", "expected"),
-    [
-        ("test-key", {}, 401),
-        ("test-key", {"X-API-Key": "otra"}, 401),
-        ("test-key", {"X-API-Key": "test-key"}, 200),
-        ("", {}, 503),
-        ("", {"X-API-Key": ""}, 503),
-    ],
-)
-def test_management_api_requires_key(
-    catalog_kb: CatalogKnowledgeBase, configured: str, headers: dict[str, str], expected: int
-) -> None:
-    settings = Settings(app_env="test", hitl_api_key=configured)  # type: ignore[arg-type]
-    app = create_app(settings, redis_client=InMemoryRedis(), knowledge_base=catalog_kb)
-    client = TestClient(app)
+def _auth_client(kb: CatalogKnowledgeBase, *, auth_enabled: bool) -> TestClient:
+    settings = Settings(
+        app_env="test",
+        hitl_auth_enabled=auth_enabled,
+        cors_allow_origins="http://localhost:5173",
+    )
+    return TestClient(create_app(settings, redis_client=InMemoryRedis(), knowledge_base=kb))
 
-    assert client.get("/api/tickets", headers=headers).status_code == expected
-    assert client.post("/api/threads/wa:x/take", headers=headers).status_code == expected
-    # Health y métricas siguen abiertos para Docker y Prometheus.
+
+def test_management_api_is_open_locally_without_credentials(
+    catalog_kb: CatalogKnowledgeBase,
+) -> None:
+    client = _auth_client(catalog_kb, auth_enabled=False)
+    response = client.get("/api/tickets", headers={"Origin": "http://localhost:5173"})
+    assert response.status_code == 200
+    # Requisitos de CORS para `credentials: "include"` en la UI.
+    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+    assert response.headers["access-control-allow-credentials"] == "true"
+    assert client.post("/api/threads/wa:x/take").status_code == 200
+
+
+def test_auth_flag_fails_closed_until_login_exists(catalog_kb: CatalogKnowledgeBase) -> None:
+    client = _auth_client(catalog_kb, auth_enabled=True)
+    assert client.get("/api/tickets").status_code == 503
     assert client.get("/health").status_code == 200
     assert client.get("/metrics").status_code == 200
 
 
-def test_every_api_route_rejects_anonymous_requests(catalog_kb: CatalogKnowledgeBase) -> None:
-    settings = Settings(app_env="test", hitl_api_key="test-key")  # type: ignore[arg-type]
-    app = create_app(settings, redis_client=InMemoryRedis(), knowledge_base=catalog_kb)
-    client = TestClient(app)
+def test_every_api_route_goes_through_get_current_user(catalog_kb: CatalogKnowledgeBase) -> None:
+    """Un hook que rechaza (como hará el login) debe cerrar todas las rutas `/api/*`."""
+    client = _auth_client(catalog_kb, auth_enabled=False)
+
+    def reject() -> None:
+        raise HTTPException(status_code=401)
+
+    client.app.dependency_overrides[get_current_user] = reject
     checked = 0
-    for path, operations in app.openapi()["paths"].items():
+    for path, operations in client.app.openapi()["paths"].items():
         if not path.startswith("/api/"):
             continue
         for method in operations:
@@ -625,20 +634,196 @@ def test_every_api_route_rejects_anonymous_requests(catalog_kb: CatalogKnowledge
     assert checked >= 10
 
 
-def test_cors_preflight_allows_api_key_header(catalog_kb: CatalogKnowledgeBase) -> None:
-    settings = Settings(
-        app_env="test",
-        hitl_api_key="test-key",  # type: ignore[arg-type]
-        cors_allow_origins="http://localhost:5173",
+MISSING_PRICES = (
+    "No se encontraron datos específicos sobre inversión, matrícula y cuotas en los "
+    "fragmentos de RAG provistos"
+)
+EXACT_PRICES = (
+    "Inscripción $100, PRE $150 y matrícula $100.\nCuota $180, o $140 con pronto pago."
+)
+PRICE_QUESTION = "¿Cuál es la inversión, matrícula y cuotas de Licenciatura en Economía?"
+
+
+class MissingEvidenceLLMClient(CapturingLLMClient):
+    """Router que no ve evidencia directa, como ocurría al faltar precios en los chunks."""
+
+    def __init__(
+        self,
+        reason: str | None = MISSING_PRICES,
+        reply_text: str = EXACT_PRICES,
+        confidence: float = 0.85,
+        program_id: str = "grado:licenciatura-en-economia",
+    ) -> None:
+        super().__init__(program_id, reply_text)
+        self.reason = reason
+        self.confidence = confidence
+
+    async def route(self, **_kwargs) -> RouterDecision:
+        return RouterDecision(
+            intent="consulta_programa",
+            program_id=self.program_id,
+            confidence_score=self.confidence,
+            has_direct_evidence=False,
+            missing_evidence_reason=self.reason,
+        )
+
+
+def test_catalog_pricing_counts_as_evidence_when_chunks_lack_prices(
+    catalog_kb: CatalogKnowledgeBase,
+) -> None:
+    """Regresión: precios publicados y borrador exacto no deben escalar por falta de datos."""
+    assert not any("$" in chunk["text"] for chunk in catalog_kb.chunks)
+    result = _ask(catalog_kb, PRICE_QUESTION, MissingEvidenceLLMClient())
+    assert result.needs_handoff is False
+    assert result.handoff_reason is None
+    assert result.program_id == "grado:licenciatura-en-economia"
+    assert result.confidence == 0.85
+    for amount in ("$100", "$150", "$180", "$140"):
+        assert amount in result.reply_text
+
+
+@pytest.mark.parametrize(
+    ("message", "llm", "expected"),
+    [
+        # El validador de montos sigue activo aunque el catálogo tenga precios.
+        (
+            PRICE_QUESTION,
+            MissingEvidenceLLMClient(reply_text="Matrícula $100.\nCuota $120."),
+            "precio_no_verificado",
+        ),
+        # Falta otro dato, no el precio.
+        (
+            "¿Qué precio tiene Licenciatura en Economía y hay parqueadero?",
+            MissingEvidenceLLMClient("Sin datos de parqueadero"),
+            "sin_evidencia_directa",
+        ),
+        # El total de la carrera no está publicado (`program_total_usd` null).
+        (
+            "¿Cuál es el costo total de Licenciatura en Economía?",
+            MissingEvidenceLLMClient("No hay un costo total publicado"),
+            "sin_evidencia_directa",
+        ),
+        (PRICE_QUESTION, MissingEvidenceLLMClient(None), "sin_evidencia_directa"),
+        (PRICE_QUESTION, MissingEvidenceLLMClient(confidence=0.5), "baja_confianza"),
+        # RULE_BLOCK y HIGH_INTENT se evalúan antes que la evidencia.
+        (
+            "¿Precio y matrícula de Auditoría y Control de Gestión?",
+            MissingEvidenceLLMClient(program_id="grado:auditoria-y-control-de-gestion"),
+            "auditoria_control_gestion_derivar",
+        ),
+        (
+            "Precio de Licenciatura en Economía, quiero pagar",
+            MissingEvidenceLLMClient(),
+            "cierre_pago_matricula",
+        ),
+    ],
+)
+def test_catalog_pricing_does_not_hide_other_handoffs(
+    catalog_kb: CatalogKnowledgeBase,
+    message: str,
+    llm: MissingEvidenceLLMClient,
+    expected: str,
+) -> None:
+    result = _ask(catalog_kb, message, llm)
+    assert result.needs_handoff is True
+    assert result.handoff_reason == expected
+
+
+def test_llm_router_receives_published_pricing(
+    catalog_kb: CatalogKnowledgeBase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = OpenAICompatibleLLMClient(api_key="dummy")
+    sent: dict = {}
+
+    async def fake_chat(**kwargs) -> dict:
+        sent.update(json.loads(kwargs["user_prompt"]))
+        return {"intent": "consulta_programa"}
+
+    monkeypatch.setattr(client, "_chat_json", fake_chat)
+    program = catalog_kb.get_program("grado:licenciatura-en-economia")
+    assert program is not None
+    asyncio.run(
+        client.route(
+            model="m",
+            temperature=0.0,
+            messages=[PRICE_QUESTION],
+            candidate_programs=[program],
+            rag_chunks=[],
+        )
     )
-    app = create_app(settings, redis_client=InMemoryRedis(), knowledge_base=catalog_kb)
-    response = TestClient(app).options(
-        "/api/tickets",
-        headers={
-            "Origin": "http://localhost:5173",
-            "Access-Control-Request-Method": "GET",
-            "Access-Control-Request-Headers": "x-api-key",
-        },
-    )
-    assert response.status_code == 200
-    assert "x-api-key" in response.headers["access-control-allow-headers"].lower()
+    [candidate] = sent["candidate_programs"]
+    assert candidate["published_pricing"] == program["pricing"]["raw_pricing_text"]
+
+
+def test_missing_evidence_uses_fixed_reason_and_keeps_explanation(
+    catalog_kb: CatalogKnowledgeBase,
+) -> None:
+    """El texto del LLM va al log y al resumen, nunca al motivo ni a Prometheus."""
+    explanation = "No hay datos sobre parqueadero\npara visitantes"
+    counter = COPILOT_ESCALATIONS_TOTAL.labels(handoff_reason="sin_evidencia_directa")
+    before = counter._value.get()
+    records: list[dict] = []
+    sink = logger.add(lambda message: records.append(message.record), level="INFO")
+    try:
+        result = _ask(
+            catalog_kb,
+            "¿Licenciatura en Economía tiene parqueadero?",
+            MissingEvidenceLLMClient(explanation, reply_text="Cuesta $999.\nGracias."),
+        )
+    finally:
+        logger.remove(sink)
+
+    one_line = "No hay datos sobre parqueadero para visitantes"
+    assert result.handoff_reason == "sin_evidencia_directa"
+    assert classify_reason_category(result.handoff_reason) == "LOW_CONFIDENCE"
+    assert counter._value.get() == before + 1
+    labels = {s.labels["handoff_reason"] for m in COPILOT_ESCALATIONS_TOTAL.collect()
+              for s in m.samples}
+    assert not any("parqueadero" in label for label in labels)
+    # Convive con el aviso de montos sin que uno desplace al otro.
+    assert len(result.summary_3_lines) <= 3
+    assert result.summary_3_lines[-2] == f"Evidencia faltante: {one_line}"
+    assert "$999" in result.summary_3_lines[-1]
+    [log] = [r for r in records if r["message"] == "copilot_decision"]
+    assert log["extra"]["missing_evidence_reason"] == one_line
+    assert log["extra"]["handoff_reason"] == "sin_evidencia_directa"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Precio de la Maestría en Gestión de Talento Humano",
+        "¿Qué horario tiene la maestría en talento humano?",
+        "Info de GESTIÓN DE TALENTO  HUMANO",
+    ],
+)
+def test_talento_humano_program_is_not_a_human_request(
+    catalog_kb: CatalogKnowledgeBase, message: str
+) -> None:
+    result = _ask(catalog_kb, message)
+    assert result.program_id == "maestria:maestria-en-gestion-de-talento-humano"
+    assert result.intent == "consulta_programa"
+    assert result.handoff_reason is None
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Quiero hablar con un humano sobre la Maestría en Gestión de Talento Humano",
+        "Maestría en Gestión de Talento Humano, pásame con un asesor",
+        "Me interesa Talento Humano, ¿puedo hablar con una persona?",
+        "Quiero una asesora para Talento Humano",
+        "Quiero hablar con una persona real",
+        "humano por favor",
+    ],
+)
+def test_explicit_human_request_still_escalates(
+    catalog_kb: CatalogKnowledgeBase, message: str
+) -> None:
+    # Con el router de reglas y con un LLM que no detecta la petición.
+    llm = CapturingLLMClient("maestria:maestria-en-gestion-de-talento-humano")
+    for client in (None, llm):
+        result = _ask(catalog_kb, message, client)
+        assert result.needs_handoff is True
+        assert result.handoff_reason == "pide_humano"
+        assert classify_reason_category(result.handoff_reason) == "USER_REQUEST"

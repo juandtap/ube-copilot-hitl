@@ -27,8 +27,10 @@ _CLOSING_PAYMENT_RE = re.compile(
     r"ya\s+quiero\s+empezar|cerrar\s+inscripci[oó]n|enlace\s+de\s+matr[ií]cula)\b",
     re.IGNORECASE,
 )
+# "Talento Humano" es nombre de programa, no una petición de atención humana.
 _ASK_HUMAN_RE = re.compile(
-    r"\b(asesor|humano|persona\s+real|agente|llamarme|llamada|hablar\s+con\s+alguien)\b",
+    r"\b(asesor(?:a|es|as)?|(?<!talento )humano|persona real|agente|llamarme|llamada|"
+    r"hablar con (?:alguien|una persona))\b",
     re.IGNORECASE,
 )
 _OBJECTION_RE = re.compile(
@@ -36,6 +38,11 @@ _OBJECTION_RE = re.compile(
     r"costoso|presupuesto)\b",
     re.IGNORECASE,
 )
+
+
+def asks_for_human(text: str) -> bool:
+    """Indica si el lead pide hablar con una persona o asesor."""
+    return bool(_ASK_HUMAN_RE.search(" ".join(text.split())))
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -128,7 +135,7 @@ class RuleBasedFallbackLLMClient:
 
         is_schol_homolog = bool(_SCHOLARSHIP_HOMOLOG_RE.search(combined))
         is_closing = bool(_CLOSING_PAYMENT_RE.search(combined))
-        is_human = bool(_ASK_HUMAN_RE.search(combined))
+        is_human = asks_for_human(combined)
         is_objection = bool(_OBJECTION_RE.search(combined))
 
         intent: RouterIntent = "otro"
@@ -394,6 +401,8 @@ class OpenAICompatibleLLMClient:
                 "category": p["category"],
                 "status": p["status"],
                 "routing_action": p.get("routing_action", "ofrecer"),
+                # Los chunks RAG no incluyen precios: sin esto el router los da por faltantes.
+                "published_pricing": (p.get("pricing") or {}).get("raw_pricing_text") or None,
             }
             for p in candidate_programs
         ]
@@ -403,7 +412,12 @@ class OpenAICompatibleLLMClient:
             "las claves: intent (consulta_programa|objecion|cierre_pago|pide_humano|otro), "
             "program_id, program_name, confidence_score (0..1), has_direct_evidence (bool), "
             "has_commercial_block (bool), is_scholarship_or_homologation_doubt (bool), "
-            "missing_evidence_reason, reasoning_short."
+            "missing_evidence_reason, reasoning_short. published_pricing es evidencia directa del "
+            "catálogo para precios, inversión, matrícula, cuotas y descuentos, aunque rag_chunks "
+            "no los mencione. Si preguntan algo que no está en published_pricing ni en rag_chunks, "
+            "has_direct_evidence es false y missing_evidence_reason indica qué dato falta. "
+            "Usa pide_humano solo si piden hablar con una persona o asesor: 'Talento Humano' es el "
+            "nombre de una maestría."
         )
         user_prompt = json.dumps(
             {

@@ -46,23 +46,14 @@ export interface ApprovedFAQ {
 
 const API_BASE_URL = (import.meta.env.VITE_API_URL ?? "http://localhost:8000").replace(/\/+$/, "");
 
-const API_KEY_STORAGE = "ube-hitl-api-key";
-
-// sessionStorage: la clave dura lo que la pestaña y nunca se incluye en el bundle.
-export const apiKeyStore = {
-  get: (): string => window.sessionStorage.getItem(API_KEY_STORAGE) ?? "",
-  set: (key: string): void => window.sessionStorage.setItem(API_KEY_STORAGE, key),
-  clear: (): void => window.sessionStorage.removeItem(API_KEY_STORAGE),
-};
-
-export class UnauthorizedError extends Error {}
-
+// Único punto de acceso a la API. PENDIENTE: al agregar el login con usuario y contraseña,
+// manejar aquí el 401 (mostrar el login). La cookie de sesión ya viaja con `credentials`.
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE_URL}${path}`, {
+    credentials: "include",
     ...init,
     headers: {
       "Content-Type": "application/json",
-      "X-API-Key": apiKeyStore.get(),
       ...(init?.headers ?? {}),
     },
   });
@@ -75,7 +66,6 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // Mantener mensaje HTTP genérico si el cuerpo no es JSON.
     }
-    if (response.status === 401) throw new UnauthorizedError(detail);
     throw new Error(detail);
   }
 

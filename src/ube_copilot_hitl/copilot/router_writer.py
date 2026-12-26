@@ -9,6 +9,7 @@ from loguru import logger
 from ube_copilot_hitl.config import Settings
 from ube_copilot_hitl.copilot.catalog import (
     CatalogKnowledgeBase,
+    has_published_price_evidence,
     is_price_query,
     normalize_for_search,
 )
@@ -16,6 +17,11 @@ from ube_copilot_hitl.copilot.llm import (
     LLMClientProtocol,
     OpenAICompatibleLLMClient,
     RuleBasedFallbackLLMClient,
+    asks_for_human,
+)
+from ube_copilot_hitl.copilot.price_guard import (
+    UNVERIFIED_PRICE_REASON,
+    find_unverified_amounts,
 )
 from ube_copilot_hitl.copilot.schemas import RouterDecision
 from ube_copilot_hitl.metrics import (
@@ -40,10 +46,10 @@ _CLOSING_PAYMENT_RE = re.compile(
     r"ya\s+quiero\s+empezar|cerrar\s+inscripci[oó]n|enlace\s+de\s+matr[ií]cula)\b",
     re.IGNORECASE,
 )
-_ASK_HUMAN_RE = re.compile(
-    r"\b(asesor|humano|persona\s+real|agente|llamarme|llamada|hablar\s+con\s+alguien)\b",
-    re.IGNORECASE,
-)
+
+# Motivo fijo: también es etiqueta de Prometheus, así que nunca lleva texto libre del LLM.
+MISSING_EVIDENCE_REASON = "sin_evidencia_directa"
+_MAX_EXPLANATION_CHARS = 200
 
 
 def strip_robotic_intro(text: str) -> str:
@@ -60,6 +66,23 @@ def _enforce_2_to_4_lines(text: str, *, keep_overflow: bool = False) -> str:
     if keep_overflow:
         return "\n".join([*lines[:3], " ".join(lines[3:])])
     return "\n".join(lines[:4])
+
+
+def _catalog_covers_missing_price(
+    decision: RouterDecision,
+    program: dict,
+    combined_query: str,
+) -> bool:
+    """Detecta el falso "sin evidencia" de precios: están en `pricing`, no en los chunks RAG.
+
+    Solo aplica si lo que el router echa en falta son precios del mismo programa; cualquier
+    otro dato faltante sigue escalando.
+    """
+    return (
+        decision.program_id == program["program_id"]
+        and is_price_query(decision.missing_evidence_reason or "")
+        and has_published_price_evidence(program, combined_query)
+    )
 
 
 def _evaluate_handoff_reason(
@@ -96,7 +119,7 @@ def _evaluate_handoff_reason(
         return "bloqueo_comercial"
 
     # 4) Solicitud explícita de humano.
-    if decision.intent == "pide_humano" or _ASK_HUMAN_RE.search(combined_query):
+    if decision.intent == "pide_humano" or asks_for_human(combined_query):
         return "pide_humano"
 
     # 5) Señal de cierre / pago / matrícula.
@@ -110,8 +133,11 @@ def _evaluate_handoff_reason(
         return "duda_becas_homologaciones"
 
     # 7) Programa inexistente, falta de evidencia exacta o baja confianza.
-    if program is None or not decision.has_direct_evidence:
-        return decision.missing_evidence_reason or "sin_evidencia_directa"
+    if program is None or not (
+        decision.has_direct_evidence
+        or _catalog_covers_missing_price(decision, program, combined_query)
+    ):
+        return MISSING_EVIDENCE_REASON
     if decision.confidence_score < min_confidence:
         return "baja_confianza"
 
@@ -264,6 +290,37 @@ class CopilotRouterWriter:
                 error=str(exc),
             ).error("copilot_writer_llm_error")
 
+        # Avisos para el asesor; reemplazan las últimas líneas del resumen (máximo 3).
+        review_notes: list[str] = []
+        missing_evidence = None
+        if handoff_reason == MISSING_EVIDENCE_REASON:
+            missing_evidence = " ".join((decision.missing_evidence_reason or "").split()) or None
+        if missing_evidence:
+            review_notes.append(f"Evidencia faltante: {missing_evidence[:_MAX_EXPLANATION_CHARS]}")
+
+        # 4) Guardrail post-LLM: ningún monto sin respaldo en el catálogo se auto-responde.
+        unverified_amounts = find_unverified_amounts(
+            reply_text,
+            program=selected_program,
+            rag_chunks=rag_chunks,
+        )
+        if unverified_amounts:
+            # Un escalado previo conserva su motivo (p. ej. RULE_BLOCK).
+            handoff_reason = handoff_reason or UNVERIFIED_PRICE_REASON
+            needs_handoff = True
+            review_notes.append(
+                f"Revisar montos sin respaldo en catálogo: {', '.join(unverified_amounts)}."
+            )
+            logger.bind(
+                thread_id=thread_id,
+                program_id=program_id,
+                handoff_reason=handoff_reason,
+                unverified_amounts=unverified_amounts,
+                writer_model=self.settings.llm_writer_model,
+            ).warning("copilot_unverified_price")
+
+        summary_lines = [*summary_lines[: 3 - len(review_notes)], *review_notes]
+
         if needs_handoff:
             COPILOT_ESCALATIONS_TOTAL.labels(handoff_reason=handoff_reason or "unknown").inc()
         else:
@@ -274,6 +331,7 @@ class CopilotRouterWriter:
             program_id=program_id,
             confidence_score=round(decision.confidence_score, 4),
             handoff_reason=handoff_reason,
+            missing_evidence_reason=missing_evidence,
             intent=decision.intent,
             decision="handoff" if needs_handoff else "auto_reply",
             router_model=self.settings.llm_router_model,

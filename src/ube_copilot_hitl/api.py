@@ -1,10 +1,8 @@
 """API REST mínima para handoff_tickets, control HUMAN_LOCKED y curation_queue."""
 
-import secrets
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Security, status
-from fastapi.security import APIKeyHeader
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
 from ube_copilot_hitl.copilot.catalog import CatalogKnowledgeBase
@@ -14,29 +12,35 @@ from ube_copilot_hitl.whatsapp.ports import HandoffTicketStore
 from ube_copilot_hitl.whatsapp.schemas import HandoffTicket
 from ube_copilot_hitl.whatsapp.service import WhatsAppWebhookService
 
-_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+class CurrentUser(BaseModel):
+    """Identidad que opera la consola HITL."""
+
+    username: str
 
 
-async def require_api_key(
-    request: Request,
-    api_key: Annotated[str | None, Security(_api_key_header)],
-) -> None:
-    """Exige `X-API-Key`; sin clave configurada la API queda cerrada, nunca abierta."""
-    expected = request.app.state.settings.hitl_api_key.get_secret_value().strip()
-    if not expected:
+async def get_current_user(request: Request) -> CurrentUser:
+    """Punto único de autenticación de `/api/*`; hoy deja pasar a un operador local.
+
+    PENDIENTE antes de LIVE o de exponer el servicio: sesión con usuario y contraseña.
+    Al implementarla, reemplazar solo el cuerpo de esta función:
+    - Leer la sesión (cookie HttpOnly + Secure + SameSite, o JWT) desde `request`.
+    - Validar al usuario en PostgreSQL (contraseñas con argon2 o bcrypt).
+    - Devolver `CurrentUser`, o lanzar 401 si la sesión falta o venció.
+    - El login debe ir en otro router: todo lo de este exige sesión.
+
+    Un endpoint que necesite la identidad puede pedir `Depends(get_current_user)`.
+    """
+    if request.app.state.settings.hitl_auth_enabled:
+        # Sin login implementado se cierra la API, para no aparentar una protección inexistente.
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="API de gestión deshabilitada: falta configurar HITL_API_KEY.",
+            detail="HITL_AUTH_ENABLED=true, pero el login con usuario y contraseña no existe aún.",
         )
-    if not secrets.compare_digest((api_key or "").encode(), expected.encode()):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="API key ausente o inválida.",
-            headers={"WWW-Authenticate": "ApiKey"},
-        )
+    return CurrentUser(username="local")
 
 
-router = APIRouter(prefix="/api", tags=["hitl"], dependencies=[Depends(require_api_key)])
+router = APIRouter(prefix="/api", tags=["hitl"], dependencies=[Depends(get_current_user)])
 
 ReasonCategory = Literal["LOW_CONFIDENCE", "RULE_BLOCK", "HIGH_INTENT", "USER_REQUEST"]
 
@@ -53,7 +57,10 @@ _USER_REQUEST_REASONS = frozenset({"pide_humano", "user_request"})
 
 
 def classify_reason_category(reason: str) -> ReasonCategory:
-    """Asigna categoría con precedencia: RULE_BLOCK → HIGH_INTENT → USER_REQUEST."""
+    """Asigna categoría con precedencia: RULE_BLOCK → HIGH_INTENT → USER_REQUEST.
+
+    El resto es LOW_CONFIDENCE, incluido `precio_no_verificado`.
+    """
     if reason in _RULE_BLOCK_REASONS:
         return "RULE_BLOCK"
     if reason in _HIGH_INTENT_REASONS:

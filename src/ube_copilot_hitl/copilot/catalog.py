@@ -112,6 +112,39 @@ def is_price_query(text: str) -> bool:
     return bool(_PRICE_QUERY_RE.search(normalize_for_search(text)))
 
 
+# Rubros que el lead puede pedir por nombre y campos de `pricing` que los publican.
+_PRICE_ITEMS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (re.compile(r"\binscripcion"), ("inscription_usd",)),
+    (re.compile(r"\bpreuniversitario"), ("preuniversitario_usd",)),
+    (re.compile(r"\bmatricula"), ("enrollment_usd",)),
+    (re.compile(r"\b(?:cuotas?|mensual)"), ("monthly_fee_usd", "installment_options")),
+    (
+        re.compile(r"\b(?:descuentos?|pronto pago)"),
+        ("discounts_text", "monthly_fee_early_payment_usd"),
+    ),
+    (re.compile(r"\bcontado"), ("cash_total_usd",)),
+    (re.compile(r"\btotal"), ("program_total_usd", "program_total_itb_usd")),
+)
+
+
+def has_published_price_evidence(program: dict[str, Any] | None, query: str) -> bool:
+    """Indica si `pricing`/`raw_pricing_text` cubre la consulta de precio del lead.
+
+    Es falso si pide por nombre un rubro no publicado (p. ej. el total de una carrera
+    cuyo `program_total_usd` es `null`).
+    """
+    pricing = (program or {}).get("pricing") or {}
+    raw = normalize_for_search(pricing.get("raw_pricing_text") or "")
+    if not raw or not is_price_query(query):
+        return False
+    norm_q = normalize_for_search(query)
+    return all(
+        pattern.search(raw) or any(pricing.get(field) for field in fields)
+        for pattern, fields in _PRICE_ITEMS
+        if pattern.search(norm_q)
+    )
+
+
 def extract_pricing_note(pricing: dict[str, Any], label: str) -> str | None:
     """Extrae completa la nota `label: ...` de `raw_pricing_text`, uniendo líneas partidas.
 

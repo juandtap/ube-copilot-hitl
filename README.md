@@ -33,7 +33,7 @@ Copia `.env.example` a `.env` en la raíz del proyecto y ajusta los secretos:
 cp .env.example .env
 ```
 
-`HITL_API_KEY` es obligatoria para usar `/api/*` y la consola HITL (cabecera `X-API-Key`). Genera una con `openssl rand -hex 32`.
+Por ahora `/api/*` y la consola HITL no piden autenticación (`HITL_AUTH_ENABLED=false`): úsalos solo en local. El login con usuario y contraseña está pendiente antes de pasar a `LIVE` o exponer el servicio.
 
 `.env` está excluido de Git mediante `.gitignore`.
 

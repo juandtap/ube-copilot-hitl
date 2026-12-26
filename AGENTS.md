@@ -6,7 +6,7 @@
 - Escalar a HITL por excepción: `RULE_BLOCK`, `HIGH_INTENT`, `USER_REQUEST` y `LOW_CONFIDENCE`.
 - Precedencia operativa: un programa cerrado o sin cupo conserva `RULE_BLOCK` aunque el mensaje incluya lenguaje de inscripción/pago; luego se evalúan demás categorías.
 - En LIVE, un escalado nunca envía respuesta automática.
-- Razones críticas conocidas: `auditoria_control_gestion_derivar`, `programa_especial_enfermeria_sin_cupo`, `programa_cerrado`, `bloqueo_comercial`, `cierre_pago_matricula`, `pide_humano` y fallos/baja evidencia/confianza.
+- Razones críticas conocidas: `auditoria_control_gestion_derivar`, `programa_especial_enfermeria_sin_cupo`, `programa_cerrado`, `bloqueo_comercial`, `cierre_pago_matricula`, `pide_humano`, `precio_no_verificado`, `sin_evidencia_directa` y fallos/baja evidencia/confianza.
 
 ## 2. Stack y arquitectura
 - Backend Python 3.12: FastAPI, Pydantic Settings, Loguru, Prometheus client, Uvicorn.
@@ -41,13 +41,17 @@
 - Endpoints disponibles: `/health`, `/metrics`, `/webhooks/whatsapp`, `/api/tickets`, `/api/threads/{id}/{take|release|state}`, `/api/curation`, `/api/faqs`.
 - Métricas cubren HTTP, dedup/allowlist, locks, latencia webhook/proceso, envíos, auto-respuestas, escalados y errores LLM.
 - UI compila (`npm run build`) correctamente.
-- Suite Python verificada: `57 passed, 1 skipped` con `uv run pytest`; la integración PostgreSQL se ejecuta si `TEST_POSTGRES_DATABASE_URL` está definida.
+- Suite Python verificada: `110 passed, 1 skipped` con `uv run pytest`; la integración PostgreSQL se ejecuta si `TEST_POSTGRES_DATABASE_URL` está definida.
 - `ruff check .` pasa sin errores.
 - `SHADOW`: las auto-respuestas solo registran el borrador en el log; los tickets (`draft`) se crean únicamente para escalados.
 - `/health` informa `persistence.backend` (`postgres`/`memory`, fijado al arrancar), `persistence.available` (`SELECT 1` en vivo, máx. 2 s), `catalog` y `warnings`; devuelve `degraded` (HTTP 200) si PostgreSQL cae, si se usa memoria fuera de tests o si falta el catálogo.
-- `/api/*` exige la cabecera `X-API-Key` igual a `HITL_API_KEY`: 401 si no coincide y 503 si no está configurada. La UI pide la clave y la guarda en `sessionStorage`; no ponerla en variables `VITE_*`. `/health`, `/metrics` y el webhook no usan esta clave.
+- `/api/*` está abierto en local (`HITL_AUTH_ENABLED=false`), sin API key. Toda la protección pasa por `get_current_user` en `api.py`, punto de extensión para el login; con `true` responde 503 porque el login aún no existe. La UI ya envía `credentials: "include"`.
 - Debounce: al arrancar se reprograman los `wa:pending:*` de Redis (teléfono en `wa:debounce_phone:*`), respetando allowlist, `HUMAN_LOCKED` y lock. Los mensajes se retiran de Redis tras registrar el resultado (en LIVE, justo antes del envío); `ticket_id` = `job_id`.
 - Precios: ante consultas de precio/inversión/costos, el writer recibe `raw_pricing_text` literal; `schedule_text` va siempre. Usar `raw_pricing_text` y no `discounts_text`, que está cortado en el catálogo.
+- Evidencia de precios: los chunks RAG no contienen montos. El router LLM recibe `published_pricing` por candidato y, si aun así reporta que faltan precios, `_catalog_covers_missing_price` lo contrasta con `pricing`/`raw_pricing_text`. Sigue escalando si el dato faltante no es de precios o si piden un rubro no publicado (p. ej. total `null`).
+- `handoff_reason` es siempre un código fijo (es etiqueta de Prometheus). La explicación del LLM va en el campo `missing_evidence_reason` del log `copilot_decision` y en el resumen del ticket (`Evidencia faltante: ...`).
+- `pide_humano` usa `asks_for_human` (`llm.py`), compartida por el router de reglas y los guardrails; ignora "Talento Humano", que es nombre de una maestría.
+- Anti-alucinación de montos (`copilot/price_guard.py`): tras el writer, todo monto en USD del borrador debe estar en `pricing`/`raw_pricing_text` o en los chunks recuperados del mismo programa; si no, escala con `precio_no_verificado` (`LOW_CONFIDENCE`) y registra `copilot_unverified_price`. Un escalado previo conserva su motivo. No detecta montos sin moneda (`cuota 120`), en palabras, ni un monto real asignado al rubro equivocado. Si se agregan FAQs a la evidencia del writer, incluirlas también en `allowed_usd_amounts`.
 - La imagen Docker incluye `data/processed`; actualizar el catálogo requiere reconstruir `app`.
 - Persistencia: `handoff_tickets`, `curation_queue` y `approved_faqs` usan PostgreSQL fuera de tests; tests usan memoria explícitamente.
 
@@ -55,8 +59,9 @@
 1. Validar end-to-end en el stack Docker una auto-respuesta en `SHADOW` (log `send_mode_shadow_auto_reply_logged` con `draft_reply`, sin envío ni ticket; ya cubierto por tests) y la persistencia tras reiniciar `app`.
 2. Subir `DEBOUNCE_TTL_SECONDS` de 20 a 60–180 segundos tras evaluar UX y carga (también ajustar esperas de pruebas).
 3. Conectar el sender real de WhatsApp Business y validar firmas/token, reintentos y errores antes de LIVE.
-4. Pasar a LIVE solo con allowlist, número real excluido por defecto, logs y rollback inmediato a SHADOW/OFF.
-5. Añadir/activar pruebas de integración para el endpoint real de Gemini y el webhook real de Meta.
+4. **Bloqueante antes de LIVE o de exponer el servicio:** implementar login con usuario y contraseña en `get_current_user` (cookie HttpOnly o JWT; argon2/bcrypt en PostgreSQL) y activar `HITL_AUTH_ENABLED`.
+5. Pasar a LIVE solo con allowlist, número real excluido por defecto, logs y rollback inmediato a SHADOW/OFF.
+6. Añadir/activar pruebas de integración para el endpoint real de Gemini y el webhook real de Meta.
 
 ## 6. Comandos rápidos
 ```bash
@@ -86,9 +91,8 @@ curl -X POST http://localhost:8000/webhooks/whatsapp \
   -d "{\"event_id\":\"evt-$STAMP\",\"thread_id\":\"wa:test-$STAMP\",\"from\":\"593984239035\",\"text\":\"¿Cuál es el precio de Economía?\"}"
 
 # Consultar estado/handoff
-# HITL_API_KEY debe estar exportada en la terminal
-curl -H "X-API-Key: $HITL_API_KEY" http://localhost:8000/api/threads/wa:test-$STAMP/state
-curl -H "X-API-Key: $HITL_API_KEY" http://localhost:8000/api/tickets
+curl http://localhost:8000/api/threads/wa:test-$STAMP/state
+curl http://localhost:8000/api/tickets
 ```
 
 Nota: sustituir ambos ID en pruebas manuales por valores nuevos; no usar el webhook real ni LIVE con números no incluidos en la allowlist.

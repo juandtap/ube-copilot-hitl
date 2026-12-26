@@ -135,8 +135,8 @@ def create_app(
                 chunks=len(active_kb.chunks),
             ).warning("catalog_not_loaded")
 
-        if not cfg.hitl_api_key.get_secret_value().strip():
-            logger.warning("hitl_api_key_not_configured_api_disabled")
+        if not cfg.hitl_auth_enabled:
+            logger.warning("hitl_api_without_authentication", send_mode=cfg.send_mode)
 
         try:
             await whatsapp_service.recover_pending_jobs()
