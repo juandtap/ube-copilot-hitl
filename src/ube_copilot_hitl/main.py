@@ -135,6 +135,14 @@ def create_app(
                 chunks=len(active_kb.chunks),
             ).warning("catalog_not_loaded")
 
+        if not cfg.hitl_api_key.get_secret_value().strip():
+            logger.warning("hitl_api_key_not_configured_api_disabled")
+
+        try:
+            await whatsapp_service.recover_pending_jobs()
+        except Exception as exc:
+            logger.warning("debounce_recovery_failed", error_type=type(exc).__name__)
+
         logger.info("service_started", version=__version__, send_mode=cfg.send_mode)
         try:
             yield
@@ -216,15 +224,17 @@ def create_app(
     async def health() -> dict[str, Any]:
         """Liveness con diagnóstico: responde 200 también en `degraded`."""
         # Se lee de app.state porque el arranque puede sustituir PostgreSQL por memoria.
-        uses_postgres = all(
-            isinstance(store, PostgresPersistenceStore)
-            for store in (application.state.ticket_store, application.state.curation_store)
-        )
+        stores = {application.state.ticket_store, application.state.curation_store}
+        postgres_stores = [s for s in stores if isinstance(s, PostgresPersistenceStore)]
+        uses_postgres = len(postgres_stores) == len(stores)
+        persistence_available = all([await store.ping() for store in postgres_stores])
         catalog_loaded = bool(active_kb.programs and active_kb.chunks)
 
         warnings: list[str] = []
         if not uses_postgres and cfg.app_env != "test":
             warnings.append("persistence_in_memory_data_lost_on_restart")
+        if not persistence_available:
+            warnings.append("postgres_unavailable")
         if not catalog_loaded:
             warnings.append("catalog_not_loaded")
 
@@ -232,7 +242,10 @@ def create_app(
             "status": "degraded" if warnings else "ok",
             "service": cfg.app_name,
             "environment": cfg.app_env,
-            "persistence": {"backend": "postgres" if uses_postgres else "memory"},
+            "persistence": {
+                "backend": "postgres" if uses_postgres else "memory",
+                "available": persistence_available,
+            },
             "catalog": {
                 "loaded": catalog_loaded,
                 "version": active_kb.version_tag,

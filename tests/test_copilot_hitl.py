@@ -357,6 +357,7 @@ def test_rest_api_tickets_thread_lock_and_curation_queue(
         app_env="test",
         send_mode="SHADOW",
         allowed_test_numbers="593984239035",
+        hitl_api_key="test-key",  # type: ignore[arg-type]
     )
     app = create_app(
         settings,
@@ -365,7 +366,7 @@ def test_rest_api_tickets_thread_lock_and_curation_queue(
         curation_store=curation,
         knowledge_base=catalog_kb,
     )
-    client = TestClient(app)
+    client = TestClient(app, headers={"X-API-Key": "test-key"})
 
     # Crear un ticket directamente en el store para probar el flujo REST.
     from ube_copilot_hitl.whatsapp import HandoffTicket
@@ -491,3 +492,153 @@ def test_blocked_program_with_enrollment_text_is_rule_block(
     assert result.needs_handoff is True
     assert result.handoff_reason == expected_reason
     assert classify_reason_category(result.handoff_reason or "") == "RULE_BLOCK"
+
+
+class CapturingLLMClient(RoboticLLMClient):
+    """Captura la evidencia que recibe el writer."""
+
+    def __init__(self, program_id: str, reply_text: str = "Línea 1\nLínea 2") -> None:
+        self.program_id = program_id
+        self.reply_text = reply_text
+        self.evidence = ""
+
+    async def route(self, **_kwargs) -> RouterDecision:
+        return RouterDecision(
+            intent="consulta_programa",
+            program_id=self.program_id,
+            confidence_score=0.95,
+            has_direct_evidence=True,
+        )
+
+    async def write(self, **kwargs) -> WriterOutput:
+        self.evidence = kwargs["exact_evidence"]
+        return WriterOutput(reply_text=self.reply_text)
+
+
+def _ask(kb: CatalogKnowledgeBase, message: str, llm: CapturingLLMClient | None = None):
+    settings = Settings(app_env="test", llm_api_key="")  # type: ignore[arg-type]
+    copilot = CopilotRouterWriter(settings=settings, knowledge_base=kb, llm_client=llm)
+    return asyncio.run(
+        copilot.route_and_answer(
+            thread_id="wa:precio", phone_normalized="593984239035", messages=[message]
+        )
+    )
+
+
+@pytest.mark.parametrize("word", ["precio", "inversión", "costo"])
+def test_price_query_gives_writer_exact_catalog_evidence(
+    catalog_kb: CatalogKnowledgeBase, word: str
+) -> None:
+    """El writer recibe el texto literal de precios y horario, sin total inventado."""
+    program = catalog_kb.get_program("grado:licenciatura-en-economia")
+    assert program is not None
+    llm = CapturingLLMClient(program["program_id"])
+
+    _ask(catalog_kb, f"¿Cuál es el {word} de Licenciatura en Economía?", llm)
+
+    assert program["pricing"]["raw_pricing_text"] in llm.evidence
+    assert program["schedule_text"] in llm.evidence
+    assert "Cuota mensual: $180 normal / $140 con pronto pago" in llm.evidence
+    assert "Total del programa: no publicado" in llm.evidence
+
+
+def test_non_price_query_omits_raw_pricing_but_keeps_schedule(
+    catalog_kb: CatalogKnowledgeBase,
+) -> None:
+    llm = CapturingLLMClient("grado:licenciatura-en-economia")
+    _ask(catalog_kb, "¿Qué horario tiene Licenciatura en Economía?", llm)
+    assert "texto literal" not in llm.evidence
+    assert "Martes, miércoles y jueves 18:00 - 22:00" in llm.evidence
+
+
+def test_economia_price_reply_keeps_exact_catalog_values(
+    catalog_kb: CatalogKnowledgeBase,
+) -> None:
+    """La respuesta determinística conserva todos los rubros y no publica un total."""
+    result = _ask(catalog_kb, "¿Cuál es el precio de Licenciatura en Economía?")
+
+    assert result.needs_handoff is False
+    assert result.program_id == "grado:licenciatura-en-economia"
+    for exact in (
+        "inscripción $100",
+        "PRE $150",
+        "matrícula $100",
+        "cuota $180 ($140 pronto pago)",
+        "5% por pago anticipado del nivel y 10% por pago anticipado de la carrera",
+        "hasta el día de inicio de clases",
+        "7 niveles de $110 c/u",
+        "Martes, miércoles y jueves 18:00 - 22:00",
+    ):
+        assert exact in result.reply_text
+    assert "total" not in result.reply_text.lower()
+    assert 2 <= len(result.reply_text.splitlines()) <= 4
+
+
+def test_price_reply_over_four_lines_does_not_lose_values(
+    catalog_kb: CatalogKnowledgeBase,
+) -> None:
+    llm = CapturingLLMClient(
+        "grado:licenciatura-en-economia",
+        "Inscripción $100\nPRE $150\nMatrícula $100\nCuota $180\nPronto pago $140",
+    )
+    result = _ask(catalog_kb, "¿Qué precio tiene Licenciatura en Economía?", llm)
+    assert len(result.reply_text.splitlines()) == 4
+    assert "$140" in result.reply_text
+
+
+@pytest.mark.parametrize(
+    ("configured", "headers", "expected"),
+    [
+        ("test-key", {}, 401),
+        ("test-key", {"X-API-Key": "otra"}, 401),
+        ("test-key", {"X-API-Key": "test-key"}, 200),
+        ("", {}, 503),
+        ("", {"X-API-Key": ""}, 503),
+    ],
+)
+def test_management_api_requires_key(
+    catalog_kb: CatalogKnowledgeBase, configured: str, headers: dict[str, str], expected: int
+) -> None:
+    settings = Settings(app_env="test", hitl_api_key=configured)  # type: ignore[arg-type]
+    app = create_app(settings, redis_client=InMemoryRedis(), knowledge_base=catalog_kb)
+    client = TestClient(app)
+
+    assert client.get("/api/tickets", headers=headers).status_code == expected
+    assert client.post("/api/threads/wa:x/take", headers=headers).status_code == expected
+    # Health y métricas siguen abiertos para Docker y Prometheus.
+    assert client.get("/health").status_code == 200
+    assert client.get("/metrics").status_code == 200
+
+
+def test_every_api_route_rejects_anonymous_requests(catalog_kb: CatalogKnowledgeBase) -> None:
+    settings = Settings(app_env="test", hitl_api_key="test-key")  # type: ignore[arg-type]
+    app = create_app(settings, redis_client=InMemoryRedis(), knowledge_base=catalog_kb)
+    client = TestClient(app)
+    checked = 0
+    for path, operations in app.openapi()["paths"].items():
+        if not path.startswith("/api/"):
+            continue
+        for method in operations:
+            url = path.replace("{", "").replace("}", "")
+            assert client.request(method, url, json={}).status_code == 401, (method, path)
+            checked += 1
+    assert checked >= 10
+
+
+def test_cors_preflight_allows_api_key_header(catalog_kb: CatalogKnowledgeBase) -> None:
+    settings = Settings(
+        app_env="test",
+        hitl_api_key="test-key",  # type: ignore[arg-type]
+        cors_allow_origins="http://localhost:5173",
+    )
+    app = create_app(settings, redis_client=InMemoryRedis(), knowledge_base=catalog_kb)
+    response = TestClient(app).options(
+        "/api/tickets",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "x-api-key",
+        },
+    )
+    assert response.status_code == 200
+    assert "x-api-key" in response.headers["access-control-allow-headers"].lower()

@@ -100,6 +100,31 @@ class RankedChunk:
     score: float
 
 
+_PRICE_QUERY_RE = re.compile(
+    r"\b(precios?|cuestan?|costos?|costar\w*|cuanto|valor(?:es)?|vale|inversion|cuotas?|"
+    r"mensualidad(?:es)?|aranceles?|matricula|inscripcion|descuentos?|pronto pago|contado|"
+    r"financia\w*|pagos?|pagar|total)\b"
+)
+
+
+def is_price_query(text: str) -> bool:
+    """Indica si el lead pregunta por precio, inversión, costos o formas de pago."""
+    return bool(_PRICE_QUERY_RE.search(normalize_for_search(text)))
+
+
+def extract_pricing_note(pricing: dict[str, Any], label: str) -> str | None:
+    """Extrae completa la nota `label: ...` de `raw_pricing_text`, uniendo líneas partidas.
+
+    `discounts_text` puede venir cortado en el salto de línea del PDF; el texto crudo no.
+    """
+    match = re.search(
+        rf"^{label}:.*(?:\n[a-záéíóúñ(].*)*",
+        pricing.get("raw_pricing_text") or "",
+        re.MULTILINE,
+    )
+    return " ".join(match.group(0).split()) if match else None
+
+
 class CatalogKnowledgeBase:
     """Carga los artefactos procesados del catálogo UBE sin mezclar guiones en precios."""
 
@@ -289,8 +314,17 @@ class CatalogKnowledgeBase:
                 snippets.append(f"[{script.get('stage_title', 'Estilo')}] {dialogue[:260]}")
         return "\n".join(snippets)
 
-    def format_exact_evidence(self, program: dict[str, Any] | None) -> str:
-        """Formatea evidencia exacta estructurada de un programa (`programs.jsonl`)."""
+    def format_exact_evidence(
+        self,
+        program: dict[str, Any] | None,
+        *,
+        include_pricing_detail: bool = False,
+    ) -> str:
+        """Formatea evidencia exacta de un programa (`programs.jsonl`).
+
+        Con `include_pricing_detail` añade el texto literal de precios del catálogo
+        (descuentos, inglés y opciones de pago).
+        """
         if program is None:
             return "Sin programa candidato con evidencia exacta."
 
@@ -302,6 +336,8 @@ class CatalogKnowledgeBase:
             lines.append(f"Modalidad: {program['modality_raw']}")
         if program.get("duration_text"):
             lines.append(f"Duración: {program['duration_text']}")
+        if program.get("schedule_text"):
+            lines.append(f"Horario (literal): {program['schedule_text']}")
 
         pricing = program.get("pricing") or {}
         fees: list[str] = []
@@ -332,6 +368,11 @@ class CatalogKnowledgeBase:
 
         if (cash := _format_usd(pricing.get("cash_total_usd"))) is not None:
             lines.append(f"Pago de contado: {cash}")
+
+        if include_pricing_detail and (raw := (pricing.get("raw_pricing_text") or "").strip()):
+            lines.append(f"Precios del catálogo (texto literal):\n{raw}")
+            if itb_total is None and pricing.get("program_total_usd") is None:
+                lines.append("Total del programa: no publicado; no calcularlo ni estimarlo.")
 
         if program.get("alternatives"):
             lines.append("Alternativas: " + ", ".join(program["alternatives"]))

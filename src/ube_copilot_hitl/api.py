@@ -1,8 +1,10 @@
 """API REST mínima para handoff_tickets, control HUMAN_LOCKED y curation_queue."""
 
+import secrets
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Security, status
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 
 from ube_copilot_hitl.copilot.catalog import CatalogKnowledgeBase
@@ -12,7 +14,29 @@ from ube_copilot_hitl.whatsapp.ports import HandoffTicketStore
 from ube_copilot_hitl.whatsapp.schemas import HandoffTicket
 from ube_copilot_hitl.whatsapp.service import WhatsAppWebhookService
 
-router = APIRouter(prefix="/api", tags=["hitl"])
+_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+async def require_api_key(
+    request: Request,
+    api_key: Annotated[str | None, Security(_api_key_header)],
+) -> None:
+    """Exige `X-API-Key`; sin clave configurada la API queda cerrada, nunca abierta."""
+    expected = request.app.state.settings.hitl_api_key.get_secret_value().strip()
+    if not expected:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="API de gestión deshabilitada: falta configurar HITL_API_KEY.",
+        )
+    if not secrets.compare_digest((api_key or "").encode(), expected.encode()):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="API key ausente o inválida.",
+            headers={"WWW-Authenticate": "ApiKey"},
+        )
+
+
+router = APIRouter(prefix="/api", tags=["hitl"], dependencies=[Depends(require_api_key)])
 
 ReasonCategory = Literal["LOW_CONFIDENCE", "RULE_BLOCK", "HIGH_INTENT", "USER_REQUEST"]
 

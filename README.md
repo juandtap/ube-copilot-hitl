@@ -33,6 +33,8 @@ Copia `.env.example` a `.env` en la raíz del proyecto y ajusta los secretos:
 cp .env.example .env
 ```
 
+`HITL_API_KEY` es obligatoria para usar `/api/*` y la consola HITL (cabecera `X-API-Key`). Genera una con `openssl rand -hex 32`.
+
 `.env` está excluido de Git mediante `.gitignore`.
 
 ## Desarrollo local con `uv`

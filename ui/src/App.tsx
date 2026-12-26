@@ -7,13 +7,21 @@ import {
   type SetStateAction,
 } from "react";
 import { AlertCircle, CheckCircle2, RefreshCw } from "lucide-react";
+import { ApiKeyForm } from "@/components/ApiKeyForm";
 import { CurationTab } from "@/components/CurationTab";
 import { TicketsTab } from "@/components/TicketsTab";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api, type ApprovedFAQ, type CurationItem, type HandoffTicket } from "@/lib/api";
+import {
+  api,
+  apiKeyStore,
+  UnauthorizedError,
+  type ApprovedFAQ,
+  type CurationItem,
+  type HandoffTicket,
+} from "@/lib/api";
 
 const POLL_INTERVAL_MS = 5000;
 
@@ -82,6 +90,28 @@ function PollingStatus({
 }
 
 export function App() {
+  const [hasKey, setHasKey] = useState(() => apiKeyStore.get() !== "");
+  const [keyRejected, setKeyRejected] = useState(false);
+
+  const handleKey = (key: string) => {
+    apiKeyStore.set(key);
+    setKeyRejected(false);
+    setHasKey(true);
+  };
+
+  const handleUnauthorized = useCallback(() => {
+    apiKeyStore.clear();
+    setKeyRejected(true);
+    setHasKey(false);
+  }, []);
+
+  if (!hasKey) {
+    return <ApiKeyForm rejected={keyRejected} onSubmit={handleKey} />;
+  }
+  return <Console onUnauthorized={handleUnauthorized} />;
+}
+
+function Console({ onUnauthorized }: { onUnauthorized: () => void }) {
   const [tickets, setTickets] = useState<HandoffTicket[]>([]);
   const [curationItems, setCurationItems] = useState<CurationItem[]>([]);
   const [faqs, setFaqs] = useState<ApprovedFAQ[]>([]);
@@ -134,6 +164,10 @@ export function App() {
         setLastUpdatedAt(Date.now());
         setError((prev) => (prev === null ? prev : null));
       } catch (err) {
+        if (err instanceof UnauthorizedError) {
+          onUnauthorized();
+          return;
+        }
         const message =
           err instanceof Error
             ? err.message
@@ -148,7 +182,7 @@ export function App() {
         }
       }
     },
-    [],
+    [onUnauthorized],
   );
 
   useEffect(() => {

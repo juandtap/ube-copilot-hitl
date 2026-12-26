@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time as _time
+from collections.abc import AsyncIterator
+from fnmatch import fnmatchcase
 from typing import Protocol
 
 from loguru import logger
@@ -30,6 +32,10 @@ class AsyncRedisProtocol(Protocol):
     async def rpush(self, name: str, *values: str) -> int: ...
 
     async def lrange(self, name: str, start: int, end: int) -> list[str]: ...
+
+    async def ltrim(self, name: str, start: int, end: int) -> bool: ...
+
+    def scan_iter(self, match: str) -> AsyncIterator[str]: ...
 
     async def expire(self, name: str, time: int) -> bool: ...
 
@@ -146,6 +152,23 @@ class InMemoryRedis:
             if end == -1:
                 return list(items[start:])
             return list(items[start : end + 1])
+
+    async def ltrim(self, name: str, start: int, end: int) -> bool:
+        async with self._mutex:
+            self._purge_key(name)
+            items, expires_at = self._lists.get(name, ([], None))
+            kept = items[start:] if end == -1 else items[start : end + 1]
+            if kept:
+                self._lists[name] = (kept, expires_at)
+            else:
+                self._lists.pop(name, None)
+            return True
+
+    async def scan_iter(self, match: str) -> AsyncIterator[str]:
+        for key in [*self._store, *self._lists]:
+            self._purge_key(key)
+            if (key in self._store or key in self._lists) and fnmatchcase(key, match):
+                yield key
 
     async def expire(self, name: str, time: int) -> bool:
         async with self._mutex:

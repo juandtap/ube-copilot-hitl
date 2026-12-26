@@ -32,7 +32,7 @@ def test_health_endpoint(client: TestClient) -> None:
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok"
-    assert body["persistence"] == {"backend": "memory"}
+    assert body["persistence"] == {"backend": "memory", "available": True}
     assert body["catalog"]["loaded"] is True
     assert body["catalog"]["programs"] > 0
     assert body["warnings"] == []

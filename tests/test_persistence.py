@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+from contextlib import asynccontextmanager
+from time import perf_counter
 
 import pytest
 from fastapi.testclient import TestClient
@@ -46,22 +48,63 @@ def test_health_reports_memory_fallback_when_postgres_is_unavailable(
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "degraded"
-    assert body["persistence"] == {"backend": "memory"}
+    assert body["persistence"] == {"backend": "memory", "available": True}
     assert "persistence_in_memory_data_lost_on_restart" in body["warnings"]
 
 
-def test_health_reports_postgres_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_health_tracks_live_postgres_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    alive = True
+
     async def succeed(_self: PostgresPersistenceStore) -> None:
         return None
 
+    async def ping(_self: PostgresPersistenceStore) -> bool:
+        return alive
+
     monkeypatch.setattr(PostgresPersistenceStore, "ensure_schema", succeed)
+    monkeypatch.setattr(PostgresPersistenceStore, "ping", ping)
     app = create_app(Settings(app_env="development"), redis_client=InMemoryRedis())
 
     with TestClient(app) as client:
         body = client.get("/health").json()
+        alive = False
+        down = client.get("/health")
+        alive = True
+        restored = client.get("/health").json()
 
     assert body["status"] == "ok"
-    assert body["persistence"] == {"backend": "postgres"}
+    assert body["persistence"] == {"backend": "postgres", "available": True}
+    assert down.status_code == 200
+    assert down.json()["status"] == "degraded"
+    assert down.json()["persistence"] == {"backend": "postgres", "available": False}
+    assert down.json()["warnings"] == ["postgres_unavailable"]
+    assert restored["status"] == "ok"
+
+
+def test_ping_is_bounded_when_connection_release_hangs() -> None:
+    class FrozenPool:
+        @asynccontextmanager
+        async def acquire(self):
+            try:
+                yield self
+            finally:
+                await asyncio.sleep(0.5)
+
+        async def fetchval(self, _query: str) -> None:
+            await asyncio.sleep(60)
+
+    async def run() -> float:
+        store = PostgresPersistenceStore("postgresql://x")
+        store.pool = FrozenPool()  # type: ignore[assignment]
+        start = perf_counter()
+        assert await store.ping(timeout_seconds=0.02) is False
+        return perf_counter() - start
+
+    assert asyncio.run(run()) < 0.3
+
+
+def test_ping_is_false_without_pool() -> None:
+    assert asyncio.run(PostgresPersistenceStore("postgresql://x").ping()) is False
 
 
 def test_postgres_repository_round_trip_when_configured() -> None:
@@ -72,6 +115,7 @@ def test_postgres_repository_round_trip_when_configured() -> None:
     async def run() -> None:
         store = PostgresPersistenceStore(database_url)
         await store.ensure_schema()
+        assert await store.ping() is True
         try:
             ticket = HandoffTicket(
                 ticket_id="ticket-persistence-test",

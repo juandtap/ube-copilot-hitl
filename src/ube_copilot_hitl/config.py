@@ -63,6 +63,9 @@ class Settings(BaseSettings):
     whatsapp_default_country_code: str = "593"
     whatsapp_verify_token: SecretStr = Field(default=SecretStr("change-me-whatsapp-verify-token"))
 
+    # Autenticación de /api/* (cabecera X-API-Key); vacía = API de gestión deshabilitada
+    hitl_api_key: SecretStr = Field(default=SecretStr(""))
+
     # LLM Router / Writer & Catálogo RAG
     llm_router_model: str = "gpt-4o-mini"
     llm_writer_model: str = "gpt-4o-mini"

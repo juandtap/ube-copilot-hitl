@@ -7,7 +7,11 @@ import re
 from loguru import logger
 
 from ube_copilot_hitl.config import Settings
-from ube_copilot_hitl.copilot.catalog import CatalogKnowledgeBase, normalize_for_search
+from ube_copilot_hitl.copilot.catalog import (
+    CatalogKnowledgeBase,
+    is_price_query,
+    normalize_for_search,
+)
 from ube_copilot_hitl.copilot.llm import (
     LLMClientProtocol,
     OpenAICompatibleLLMClient,
@@ -48,10 +52,13 @@ def strip_robotic_intro(text: str) -> str:
     return cleaned or text.strip()
 
 
-def _enforce_2_to_4_lines(text: str) -> str:
+def _enforce_2_to_4_lines(text: str, *, keep_overflow: bool = False) -> str:
+    """Limita a 4 líneas; con `keep_overflow` une el excedente para no perder valores."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if len(lines) <= 4:
         return "\n".join(lines)
+    if keep_overflow:
+        return "\n".join([*lines[:3], " ".join(lines[3:])])
     return "\n".join(lines[:4])
 
 
@@ -210,7 +217,11 @@ class CopilotRouterWriter:
         needs_handoff = handoff_reason is not None
 
         # 3) Llamada al LLM Writer (respuesta corta o borrador para ticket).
-        exact_evidence = self.kb.format_exact_evidence(selected_program)
+        asks_price = is_price_query(combined_query)
+        exact_evidence = self.kb.format_exact_evidence(
+            selected_program,
+            include_pricing_detail=asks_price,
+        )
         style_examples = self.kb.format_style_examples(limit=2)
         try:
             writer_out = await self.llm.write(
@@ -223,7 +234,10 @@ class CopilotRouterWriter:
                 style_examples=style_examples,
                 handoff_reason=handoff_reason,
             )
-            reply_text = _enforce_2_to_4_lines(strip_robotic_intro(writer_out.reply_text))
+            reply_text = _enforce_2_to_4_lines(
+                strip_robotic_intro(writer_out.reply_text),
+                keep_overflow=asks_price,
+            )
             summary_lines = [s.strip() for s in writer_out.summary_3_lines if s.strip()][:3]
             if not summary_lines:
                 summary_lines = [

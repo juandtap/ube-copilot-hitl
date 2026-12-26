@@ -41,10 +41,13 @@
 - Endpoints disponibles: `/health`, `/metrics`, `/webhooks/whatsapp`, `/api/tickets`, `/api/threads/{id}/{take|release|state}`, `/api/curation`, `/api/faqs`.
 - Métricas cubren HTTP, dedup/allowlist, locks, latencia webhook/proceso, envíos, auto-respuestas, escalados y errores LLM.
 - UI compila (`npm run build`) correctamente.
-- Suite Python verificada: `34 passed, 1 skipped` con `uv run pytest`; la integración PostgreSQL se ejecuta si `TEST_POSTGRES_DATABASE_URL` está definida.
+- Suite Python verificada: `57 passed, 1 skipped` con `uv run pytest`; la integración PostgreSQL se ejecuta si `TEST_POSTGRES_DATABASE_URL` está definida.
 - `ruff check .` pasa sin errores.
 - `SHADOW`: las auto-respuestas solo registran el borrador en el log; los tickets (`draft`) se crean únicamente para escalados.
-- `/health` informa `persistence.backend` (`postgres`/`memory`, fijado al arrancar), `catalog` y `warnings`; devuelve `degraded` (HTTP 200) si cae a memoria fuera de tests o si falta el catálogo.
+- `/health` informa `persistence.backend` (`postgres`/`memory`, fijado al arrancar), `persistence.available` (`SELECT 1` en vivo, máx. 2 s), `catalog` y `warnings`; devuelve `degraded` (HTTP 200) si PostgreSQL cae, si se usa memoria fuera de tests o si falta el catálogo.
+- `/api/*` exige la cabecera `X-API-Key` igual a `HITL_API_KEY`: 401 si no coincide y 503 si no está configurada. La UI pide la clave y la guarda en `sessionStorage`; no ponerla en variables `VITE_*`. `/health`, `/metrics` y el webhook no usan esta clave.
+- Debounce: al arrancar se reprograman los `wa:pending:*` de Redis (teléfono en `wa:debounce_phone:*`), respetando allowlist, `HUMAN_LOCKED` y lock. Los mensajes se retiran de Redis tras registrar el resultado (en LIVE, justo antes del envío); `ticket_id` = `job_id`.
+- Precios: ante consultas de precio/inversión/costos, el writer recibe `raw_pricing_text` literal; `schedule_text` va siempre. Usar `raw_pricing_text` y no `discounts_text`, que está cortado en el catálogo.
 - La imagen Docker incluye `data/processed`; actualizar el catálogo requiere reconstruir `app`.
 - Persistencia: `handoff_tickets`, `curation_queue` y `approved_faqs` usan PostgreSQL fuera de tests; tests usan memoria explícitamente.
 
@@ -83,8 +86,9 @@ curl -X POST http://localhost:8000/webhooks/whatsapp \
   -d "{\"event_id\":\"evt-$STAMP\",\"thread_id\":\"wa:test-$STAMP\",\"from\":\"593984239035\",\"text\":\"¿Cuál es el precio de Economía?\"}"
 
 # Consultar estado/handoff
-curl http://localhost:8000/api/threads/wa:test-$STAMP/state
-curl http://localhost:8000/api/tickets
+# HITL_API_KEY debe estar exportada en la terminal
+curl -H "X-API-Key: $HITL_API_KEY" http://localhost:8000/api/threads/wa:test-$STAMP/state
+curl -H "X-API-Key: $HITL_API_KEY" http://localhost:8000/api/tickets
 ```
 
 Nota: sustituir ambos ID en pruebas manuales por valores nuevos; no usar el webhook real ni LIVE con números no incluidos en la allowlist.

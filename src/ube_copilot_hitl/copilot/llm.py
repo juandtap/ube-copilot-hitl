@@ -9,7 +9,12 @@ from typing import Any, Protocol
 
 import httpx
 
-from ube_copilot_hitl.copilot.catalog import CatalogKnowledgeBase, normalize_for_search
+from ube_copilot_hitl.copilot.catalog import (
+    CatalogKnowledgeBase,
+    extract_pricing_note,
+    is_price_query,
+    normalize_for_search,
+)
 from ube_copilot_hitl.copilot.schemas import RouterDecision, RouterIntent, WriterOutput
 
 _SCHOLARSHIP_HOMOLOG_RE = re.compile(
@@ -259,8 +264,13 @@ class RuleBasedFallbackLLMClient:
         lines = [
             f"¡Hola! {program['name']} está disponible en modalidad {program['modality_raw']}."
         ]
+        details: list[str] = []
         if program.get("duration_text"):
-            lines.append(f"Duración: {program['duration_text']}.")
+            details.append(f"Duración: {program['duration_text']}.")
+        if program.get("schedule_text"):
+            details.append(f"Horario: {program['schedule_text']}.")
+        if details:
+            lines.append(" ".join(details))
 
         cost_parts: list[str] = []
         if (ins := _format_usd_short(pricing.get("inscription_usd"))) is not None:
@@ -277,10 +287,21 @@ class RuleBasedFallbackLLMClient:
                 cost_parts.append(f"cuota mensual {monthly}")
         elif (total := _format_usd_short(pricing.get("program_total_usd"))) is not None:
             cost_parts.append(f"total {total}")
+        elif (itb := _format_usd_short(pricing.get("program_total_itb_usd"))) is not None:
+            other = _format_usd_short(pricing.get("program_total_other_ies_usd"))
+            cost_parts.append(f"total {itb} (ITB)" + (f" / {other} (otras IES)" if other else ""))
 
         if cost_parts:
             lines.append("Valores: " + ", ".join(cost_parts) + ".")
-        lines.append("¿Quieres que te comparta los requisitos de admisión o el horario?")
+        notes = [
+            note
+            for label in ("Descuentos?", "Inglés")
+            if (note := extract_pricing_note(pricing, label)) is not None
+        ]
+        if notes and is_price_query(lead_text):
+            lines.append(" ".join(f"{note.rstrip('.')}." for note in notes))
+        else:
+            lines.append("¿Quieres que te comparta los requisitos de admisión?")
 
         summary = [
             f"Consulta directa de programa activo: {program['name']}.",
@@ -416,8 +437,13 @@ class OpenAICompatibleLLMClient:
             "Redacta mensajes de WhatsApp para UBE en tono humano, cercano y directo "
             "(2 a 4 líneas cortas). PROHIBIDO decir 'soy un asistente virtual', 'soy un bot', "
             "'como IA' o autopresentaciones robóticas. Usa los guiones de referencia SOLO para "
-            "estilo y tono, NUNCA para precios ni conteos. Responde SOLO JSON válido con "
-            "reply_text (str) y summary_3_lines (lista de hasta 3 frases breves)."
+            "estilo y tono, NUNCA para precios ni conteos. Copia montos y horario tal como "
+            "aparecen en exact_evidence, sin redondear ni generalizar. Si preguntan por precio, "
+            "inversión o costos, incluye todos los rubros publicados (inscripción, PRE, matrícula, "
+            "cuota normal y con pronto pago, descuentos e inglés), agrupados en máximo 4 líneas. "
+            "NUNCA sumes ni estimes un total que exact_evidence no publique. "
+            "Responde SOLO JSON válido con reply_text (str) y "
+            "summary_3_lines (lista de hasta 3 frases breves)."
         )
         user_prompt = json.dumps(
             {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from typing import Any
@@ -63,6 +64,7 @@ class PostgresPersistenceStore:
     def __init__(self, database_url: str) -> None:
         self.database_url = database_url
         self.pool: asyncpg.Pool | None = None
+        self._ping_tasks: set[asyncio.Task[bool]] = set()
 
     async def ensure_schema(self) -> None:
         if self.pool is None:
@@ -72,6 +74,30 @@ class PostgresPersistenceStore:
             for statement in SCHEMA_SQL.split(";"):
                 if statement.strip():
                     await connection.execute(statement)
+
+    async def ping(self, *, timeout_seconds: float = 2.0) -> bool:
+        """Comprueba si PostgreSQL responde ahora mismo, sin propagar errores."""
+        if self.pool is None:
+            return False
+        # asyncio.wait no espera la limpieza: si PostgreSQL está congelado, asyncpg puede
+        # bloquearse al liberar la conexión y un timeout normal no acotaría la respuesta.
+        task = asyncio.create_task(self._select_one(self.pool))
+        self._ping_tasks.add(task)
+        task.add_done_callback(self._ping_tasks.discard)
+        done, _ = await asyncio.wait({task}, timeout=timeout_seconds)
+        if not done:
+            task.cancel()
+            return False
+        return task.result()
+
+    @staticmethod
+    async def _select_one(pool: asyncpg.Pool) -> bool:
+        try:
+            async with pool.acquire() as connection:
+                await connection.fetchval("SELECT 1")
+        except (OSError, TimeoutError, asyncpg.PostgresError, asyncpg.InterfaceError):
+            return False
+        return True
 
     async def close(self) -> None:
         if self.pool is not None:

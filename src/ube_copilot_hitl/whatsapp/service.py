@@ -35,6 +35,7 @@ from ube_copilot_hitl.whatsapp.schemas import (
     WebhookEventResult,
 )
 
+# Compare-and-delete: libera locks y también confirma jobs de debounce.
 RELEASE_LOCK_SCRIPT = """
 if redis.call("get", KEYS[1]) == ARGV[1] then
     return redis.call("del", KEYS[1])
@@ -57,6 +58,10 @@ def _job_key(thread_id: str) -> str:
 
 def _pending_key(thread_id: str) -> str:
     return f"wa:pending:{thread_id}"
+
+
+def _phone_key(thread_id: str) -> str:
+    return f"wa:debounce_phone:{thread_id}"
 
 
 def _state_key(thread_id: str) -> str:
@@ -93,6 +98,62 @@ class WhatsAppWebhookService:
         if not allowlist:
             return True
         return phone_normalized in allowlist
+
+    @property
+    def _pending_ttl(self) -> int:
+        return max(int(self.settings.debounce_ttl_seconds * 4), 300)
+
+    async def recover_pending_jobs(self) -> int:
+        """Reprograma al arrancar los debounce que quedaron en Redis tras un reinicio."""
+        prefix = _pending_key("")
+        thread_ids = {key.removeprefix(prefix) async for key in self.redis.scan_iter(f"{prefix}*")}
+        recovered = 0
+        for thread_id in thread_ids:
+            phone_normalized = await self.redis.get(_phone_key(thread_id))
+            if phone_normalized is None:
+                # Mensajes previos a `wa:debounce_phone`: solo si el hilo es `wa:<teléfono>`.
+                candidate = thread_id.removeprefix("wa:")
+                if not candidate.isdigit():
+                    logger.bind(thread_id=thread_id).warning("debounce_recovery_missing_phone")
+                    continue
+                phone_normalized = candidate
+
+            # La allowlist pudo cambiar entre arranques.
+            if not self._is_allowlisted(phone_normalized):
+                await self.redis.delete(
+                    _pending_key(thread_id), _job_key(thread_id), _phone_key(thread_id)
+                )
+                logger.bind(thread_id=thread_id).info("debounce_recovery_not_allowlisted")
+                continue
+
+            job_id = await self.redis.get(_job_key(thread_id)) or str(uuid4())
+            await self.redis.set(_job_key(thread_id), job_id, ex=self._pending_ttl)
+            await self.redis.set(_phone_key(thread_id), phone_normalized, ex=self._pending_ttl)
+            await self.redis.expire(_pending_key(thread_id), self._pending_ttl)
+
+            # Un cierre abrupto deja el lock tomado: esperar a que expire por TTL.
+            delay = self.settings.debounce_ttl_seconds
+            if await self.redis.get(_lock_key(thread_id)) is not None:
+                delay = max(delay, self.settings.lock_ttl_seconds + 1.0)
+
+            self._pending_tasks[thread_id] = asyncio.create_task(
+                self._run_debounced_job(
+                    thread_id=thread_id,
+                    phone_normalized=phone_normalized,
+                    job_id=job_id,
+                    delay_seconds=delay,
+                )
+            )
+            recovered += 1
+            logger.bind(thread_id=thread_id, job_id=job_id, delay_seconds=delay).info(
+                "debounce_job_recovered"
+            )
+        return recovered
+
+    async def _ack_job(self, thread_id: str, job_id: str, messages_count: int) -> None:
+        """Retira de Redis solo los mensajes procesados, conservando los que llegaron después."""
+        await self.redis.ltrim(_pending_key(thread_id), messages_count, -1)
+        await self.redis.eval(RELEASE_LOCK_SCRIPT, 1, _job_key(thread_id), job_id)
 
     async def handle_event(self, event: NormalizedWebhookEvent) -> WebhookEventResult:
         """Procesa un evento normalizado aplicando allowlist → dedup → debounce/lock."""
@@ -180,7 +241,9 @@ class WhatsAppWebhookService:
             )
 
         # 5) Acumular mensaje y reiniciar ventana TTL de debounce.
-        pending_ttl = max(int(self.settings.debounce_ttl_seconds * 4), 300)
+        pending_ttl = self._pending_ttl
+        # El teléfono permite recuperar el job tras un reinicio (thread_id puede no contenerlo).
+        await self.redis.set(_phone_key(thread_id), phone_normalized, ex=pending_ttl)
         await self.redis.rpush(_pending_key(thread_id), event.text)
         await self.redis.expire(_pending_key(thread_id), pending_ttl)
 
@@ -288,9 +351,12 @@ class WhatsAppWebhookService:
         thread_id: str,
         phone_normalized: str,
         job_id: str,
+        delay_seconds: float | None = None,
     ) -> None:
         try:
-            await self._sleep(self.settings.debounce_ttl_seconds)
+            await self._sleep(
+                self.settings.debounce_ttl_seconds if delay_seconds is None else delay_seconds
+            )
             await self.execute_job(
                 thread_id=thread_id,
                 phone_normalized=phone_normalized,
@@ -353,8 +419,8 @@ class WhatsAppWebhookService:
                 return False
 
             messages = await self.redis.lrange(_pending_key(thread_id), 0, -1)
-            await self.redis.delete(_pending_key(thread_id), _job_key(thread_id))
             if not messages:
+                await self.redis.eval(RELEASE_LOCK_SCRIPT, 1, _job_key(thread_id), job_id)
                 return False
 
             router_result = await self.router_rag.route_and_answer(
@@ -362,6 +428,16 @@ class WhatsAppWebhookService:
                 phone_normalized=phone_normalized,
                 messages=messages,
             )
+
+            # Durante el LLM un asesor pudo tomar el hilo (borra el job) o llegar otro mensaje.
+            if await self.redis.get(_job_key(thread_id)) != job_id:
+                logger.bind(thread_id=thread_id, job_id=job_id).info("execution_superseded")
+                return False
+
+            # Los mensajes se confirman tras registrar el resultado, para sobrevivir a un
+            # reinicio. Excepción: antes de un envío LIVE, para no duplicarlo al cliente.
+            if send_mode == "LIVE" and not router_result.needs_handoff:
+                await self._ack_job(thread_id, job_id, len(messages))
 
             summary_lines = router_result.summary_3_lines or [
                 f"Programa: {router_result.program_id or 'N/D'}.",
@@ -402,6 +478,7 @@ class WhatsAppWebhookService:
                 ).info("send_mode_shadow_auto_reply_logged")
             elif send_mode == "SHADOW":
                 ticket = HandoffTicket(
+                    ticket_id=job_id,  # Idempotente si el job se repite tras un reinicio.
                     thread_id=thread_id,
                     phone_normalized=phone_normalized,
                     program_id=router_result.program_id,
@@ -434,6 +511,7 @@ class WhatsAppWebhookService:
                 if router_result.needs_handoff:
                     # Regla estricta: en escalado NO se envía respuesta automática.
                     ticket = HandoffTicket(
+                        ticket_id=job_id,  # Idempotente si el job se repite tras un reinicio.
                         thread_id=thread_id,
                         phone_normalized=phone_normalized,
                         program_id=router_result.program_id,
@@ -462,6 +540,7 @@ class WhatsAppWebhookService:
                         handoff_reason=router_result.handoff_reason,
                         intent=router_result.intent,
                     ).info("send_mode_live_escalated_no_auto_send")
+                    await self._ack_job(thread_id, job_id, len(messages))
                     return True
 
                 allowlist = self.settings.allowed_test_numbers_normalized
@@ -499,6 +578,8 @@ class WhatsAppWebhookService:
                     intent=router_result.intent,
                 ).info("send_mode_live_sent")
 
+            if send_mode != "LIVE":
+                await self._ack_job(thread_id, job_id, len(messages))
             return True
         finally:
             WHATSAPP_PROCESSING_LATENCY_SECONDS.labels(send_mode=send_mode).observe(
